@@ -20,7 +20,7 @@ type stackFixture struct {
 // plain-tar layer blobs, one config, and one manifest.  If labeled is true, the manifest carries
 // the containerd.io/gc.ref.content.config label so buildLayerStack finds it via the PASS 1 fast
 // path (labeled-manifest walk); otherwise only PASS 2 (full blob scan) applies.
-func buildStackFixture(b *testing.B, depth int, labeled bool) stackFixture {
+func buildStackFixture(b testing.TB, depth int, labeled bool) stackFixture {
 	b.Helper()
 	cs := newTestStore(b)
 

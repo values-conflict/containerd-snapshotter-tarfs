@@ -61,7 +61,7 @@ type Snapshotter struct {
 // activeMount tracks a live FUSE server for a single snapshot.
 type activeMount struct {
 	server     *fuse.Server
-	mountpoint string // FUSE mount directory; empty when FUSE unavailable
+	mountpoint string // FUSE mount directory; empty when the snapshot has no parent layer chain to mount
 	upperDir   string // non-empty for writable (KindActive) snapshots
 	workDir    string // overlay workdir for writable snapshots
 }
@@ -406,7 +406,7 @@ func isExtractionKey(key string) bool {
 //
 // For extraction-type snapshots we return empty mounts so containerd extracts the layer tar into a throwaway temp dir (to compute and verify the DiffID) without requiring a bind mount syscall.  The blob stays in the content store and is read at FUSE mount time.
 //
-// For container-serving snapshots (View / non-extraction Prepare) we attempt to mount the parent layer chain via FUSE.  If FUSE is unavailable in this environment the snapshot is still created and the mounts are returned, but they point at an empty directory.  Container filesystems will be empty in that degraded mode -- the implementation is correct, it just needs FUSE to actually serve content.
+// For container-serving snapshots (View / non-extraction Prepare) we mount the parent layer chain via FUSE.  If the layer stack cannot be built or the FUSE mount fails, the error is returned and the snapshot is not created -- we never hand back mounts that point at an empty directory, because a container with an empty rootfs fails far from the real cause (runc reporting that the image's entrypoint is "not found in $PATH").
 func (s *Snapshotter) buildMount(ctx context.Context, key string, kind snapshots.Kind, topChainID, committedUpperDir string) (*activeMount, error) {
 	am := &activeMount{}
 
@@ -421,55 +421,55 @@ func (s *Snapshotter) buildMount(ctx context.Context, key string, kind snapshots
 
 		fsLayers, err := s.buildLayerStack(pctx, topChainID)
 		if err != nil {
-			log.Printf("tarfs: buildLayerStack for %q: %v (serving empty directory)", key, err)
-		} else {
-			// committedUpperDir (if set) is the top layer: content written by a build container whose active snapshot was committed before BuildKit computed its diff blob
-			if committedUpperDir != "" {
-				fsLayers = append(fsLayers, os.DirFS(committedUpperDir)) // top layer goes at end (bottom-first)
-			}
-
-			// buildLayerStack returns bottom-first; LayeredFS wants top-first
-			if len(fsLayers) > 1 {
-				for i, j := 0, len(fsLayers)-1; i < j; i, j = i+1, j-1 {
-					fsLayers[i], fsLayers[j] = fsLayers[j], fsLayers[i]
-				}
-			}
-
-			var merged fs.FS
-			if len(fsLayers) == 1 {
-				merged = fsLayers[0]
-			} else {
-				merged = &LayeredFS{layers: fsLayers}
-			}
-
-			mountpoint := filepath.Join(s.root, "mounts", keyPath(key))
-			if err := os.MkdirAll(mountpoint, 0o755); err != nil {
-				return nil, fmt.Errorf("creating mountpoint %q: %w", mountpoint, err)
-			}
-
-			// the tarfs content is immutable (fixed tar archive), so it is safe to
-			// cache FUSE dentries and attrs indefinitely -- the kernel default of 1s
-			// causes ESTALE when overlayfs tries to reconstruct expired dentries via
-			// d_real() without CAP_EXPORT_SUPPORT, breaking ctr run
-			forever := time.Duration(math.MaxInt64)
-			server, err := go2fuse.Mount(mountpoint, merged, &gofusefs.Options{
-				EntryTimeout: &forever,
-				AttrTimeout:  &forever,
-				MountOptions: fuse.MountOptions{
-					AllowOther: true,
-					FsName:     "tarfs",
-					Name:       "tarfs",
-				},
-			})
-			if err != nil {
-				// FUSE unavailable: log and continue in degraded mode -- mounts
-				// will point at the empty mountpoint directory
-				log.Printf("tarfs: FUSE mount unavailable for %q: %v (serving empty directory)", key, err)
-			} else {
-				am.server = server
-			}
-			am.mountpoint = mountpoint
+			return nil, fmt.Errorf("building layer stack for %q (chain %s): %w", key, topChainID, err)
 		}
+
+		// committedUpperDir (if set) is the top layer: content written by a build container whose active snapshot was committed before BuildKit computed its diff blob
+		if committedUpperDir != "" {
+			fsLayers = append(fsLayers, os.DirFS(committedUpperDir)) // top layer goes at end (bottom-first)
+		}
+
+		// buildLayerStack returns bottom-first; LayeredFS wants top-first
+		if len(fsLayers) > 1 {
+			for i, j := 0, len(fsLayers)-1; i < j; i, j = i+1, j-1 {
+				fsLayers[i], fsLayers[j] = fsLayers[j], fsLayers[i]
+			}
+		}
+
+		var merged fs.FS
+		if len(fsLayers) == 1 {
+			merged = fsLayers[0]
+		} else {
+			merged = &LayeredFS{layers: fsLayers}
+		}
+
+		mountpoint := filepath.Join(s.root, "mounts", keyPath(key))
+		if err := os.MkdirAll(mountpoint, 0o755); err != nil {
+			return nil, fmt.Errorf("creating mountpoint %q: %w", mountpoint, err)
+		}
+
+		// the tarfs content is immutable (fixed tar archive), so it is safe to
+		// cache FUSE dentries and attrs indefinitely -- the kernel default of 1s
+		// causes ESTALE when overlayfs tries to reconstruct expired dentries via
+		// d_real() without CAP_EXPORT_SUPPORT, breaking ctr run
+		forever := time.Duration(math.MaxInt64)
+		server, err := go2fuse.Mount(mountpoint, merged, &gofusefs.Options{
+			EntryTimeout: &forever,
+			AttrTimeout:  &forever,
+			MountOptions: fuse.MountOptions{
+				// try mount(2) directly and only fall back to fusermount if that fails (we normally run as root, and fusermount3 has been seen refusing mountpoints under our state dir on ubuntu-26.04 runners with "Permission denied")
+				DirectMount: true,
+				AllowOther:  true,
+				FsName:      "tarfs",
+				Name:        "tarfs",
+			},
+		})
+		if err != nil {
+			_ = os.Remove(mountpoint)
+			return nil, fmt.Errorf("mounting FUSE filesystem for %q at %q: %w", key, mountpoint, err)
+		}
+		am.server = server
+		am.mountpoint = mountpoint
 	}
 
 	if kind == snapshots.KindActive {

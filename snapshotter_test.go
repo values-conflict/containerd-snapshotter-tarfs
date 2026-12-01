@@ -472,3 +472,30 @@ func TestOpenLayerByDiffID_multiLayer(t *testing.T) {
 		t.Error("Open etc/secret: expected error (whiteout), got nil")
 	}
 }
+
+// TestView_unresolvableChainIsAnError asserts that a View whose parent chain cannot be resolved to layer blobs fails outright instead of returning mounts over an empty directory (an empty rootfs surfaces much later as a confusing runc "executable file not found in $PATH").
+func TestView_unresolvableChainIsAnError(t *testing.T) {
+	ctx := context.Background()
+	sn, err := NewSnapshotter(ctx, t.TempDir(), newTestStore(t))
+	if err != nil {
+		t.Fatalf("NewSnapshotter: %v", err)
+	}
+
+	key := "default/2/view"
+	parent := "default/1/" + digest.FromString("no layer blobs for this chain").String()
+
+	mounts, err := sn.View(ctx, key, parent)
+	if err == nil {
+		t.Fatalf("View: got %d mount(s) and no error for an unresolvable chain; want an error", len(mounts))
+	}
+
+	sn.mu.Lock()
+	_, tracked := sn.mounts[key]
+	sn.mu.Unlock()
+	if tracked {
+		t.Errorf("failed View left %q in the live mounts table", key)
+	}
+	if _, ok := sn.layerChains.Load(key); ok {
+		t.Errorf("failed View left %q in layerChains", key)
+	}
+}

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -20,6 +22,23 @@ func checkFUSE(tb testing.TB) {
 			tb.Skip("FUSE not available: neither fusermount nor fusermount3 found (install fuse3 package)")
 		}
 	}
+}
+
+// skipUnlessFUSEMounts skips the test unless a trivial FUSE mount actually works in this environment.  Unlike checkFUSE this does not require a fusermount binary: DirectMount only needs access to /dev/fuse and CAP_SYS_ADMIN, and the snapshotter's own mounts rely on that.
+func skipUnlessFUSEMounts(tb testing.TB) {
+	tb.Helper()
+	probe := makeTar(tb, []struct{ name, body string }{{"probe", ""}})
+	server, err := go2fuse.Mount(tb.TempDir(), probe, &gofusefs.Options{
+		MountOptions: fuse.MountOptions{
+			FsName:      "tarfs-probe",
+			Name:        "tarfs-probe",
+			DirectMount: true,
+		},
+	})
+	if err != nil {
+		tb.Skipf("FUSE mount unavailable in this environment: %v", err)
+	}
+	_ = server.Unmount()
 }
 
 func TestFUSEMount_singleLayer(t *testing.T) {
@@ -78,5 +97,53 @@ func TestFUSEMount_singleLayer(t *testing.T) {
 	}
 	if info.Mode()&fs.ModeType != 0 {
 		t.Errorf("hello should be a regular file, got mode %v", info.Mode())
+	}
+}
+
+// TestView_servesLayersViaFUSE drives the real View path (layer stack resolution, FUSE mount, teardown) over a two-layer image and reads each layer's files back through the returned mount.  A View that cannot mount must fail rather than hand back an empty directory, so once FUSE is known to work here any View error is a genuine failure.
+func TestView_servesLayersViaFUSE(t *testing.T) {
+	skipUnlessFUSEMounts(t)
+
+	ctx := context.Background()
+	fx := buildStackFixture(t, 2, true)
+	sn, err := NewSnapshotter(ctx, t.TempDir(), fx.sn.cs)
+	if err != nil {
+		t.Fatalf("NewSnapshotter: %v", err)
+	}
+
+	key := "default/2/view"
+	mounts, err := sn.View(ctx, key, "default/1/"+fx.topChainID)
+	if err != nil {
+		t.Fatalf("View: %v", err)
+	}
+	removed := false
+	t.Cleanup(func() {
+		if !removed {
+			_ = sn.Remove(ctx, key)
+		}
+	})
+	if len(mounts) != 1 {
+		t.Fatalf("View: got %d mounts, want 1: %+v", len(mounts), mounts)
+	}
+	src := mounts[0].Source
+
+	// each layer contributes one file (see buildStackFixture)
+	for name, want := range map[string]string{"l0/f": "0\n", "l1/f": "1\n"} {
+		got, err := os.ReadFile(filepath.Join(src, name))
+		if err != nil {
+			t.Errorf("ReadFile %s: %v", name, err)
+			continue
+		}
+		if string(got) != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
+	}
+
+	if err := sn.Remove(ctx, key); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	removed = true
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Errorf("mountpoint %q still present after Remove (stat err: %v)", src, err)
 	}
 }

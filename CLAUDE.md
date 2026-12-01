@@ -29,7 +29,7 @@ The standard containerd snapshotters (overlay, native) extract each layer's tar 
 3. Open each blob: gzip via `gsip.NewReader` (or zero-decompression `gsip.Decode` from a persisted checkpoint index), zstd via `klauspost/compress/zstd`, uncompressed tarballs directly
 4. Feed each `io.ReaderAt` into `tarfs.New` to get a seek-capable `fs.FS` over the tar entries
 5. Stack the per-layer `fs.FS` instances into a `LayeredFS` that implements whiteout semantics
-6. Mount the `LayeredFS` as a FUSE filesystem via `cpuguy83/go2fuse` (which adapts `io/fs.FS` to hanwen/go-fuse)
+6. Mount the `LayeredFS` as a FUSE filesystem via `cpuguy83/go2fuse` (which adapts `io/fs.FS` to hanwen/go-fuse), with go-fuse's `DirectMount` so it calls `mount(2)` itself and only falls back to the setuid `fusermount` helper if that fails
 7. Return the FUSE mount point as a bind mount (View) or as the lowerdir of an overlayfs mount (Active/writable)
 
 **Snapshot kinds:**
@@ -45,6 +45,7 @@ The standard containerd snapshotters (overlay, native) extract each layer's tar 
 - Mounts live at `<state-root>/mounts/<sha256(key)>/`
 - Active mounts tracked in-process; View/Active snapshots do NOT survive process restarts (FUSE mounts are gone, FUSE directories are stale)
 - `Remove` unmounts and removes the mount directory
+- A snapshot that cannot be served is never created: if `buildLayerStack` or the FUSE mount fails, the error is returned from `Prepare`/`View`/`Mounts` rather than handing back mounts over an empty directory.  An empty rootfs otherwise surfaces much later and far from the cause, as the runtime's `executable file not found in $PATH` for the image's entrypoint.
 
 ## Key dependencies
 
@@ -122,6 +123,13 @@ The anchor for all processes is `unshare --user --map-root-user --mount`.  ALL p
 ```console
 $ go test -exec "unshare --user --map-root-user --mount" ./...
 ```
+
+**When `/dev/fuse` is not usable:** some environments (for example containers whose device allowlist omits `/dev/fuse`) refuse to open it even as root, so entering a user namespace does not help and the FUSE-dependent tests (`TestFUSEMount_singleLayer`, `TestView_servesLayersViaFUSE`) skip themselves.  To exercise them anyway, build the test binary and run it somewhere the device is available, for example in a container that is given the device and `CAP_SYS_ADMIN`:
+```console
+$ go test -c -o /tmp/tarfs.test .
+$ docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --volume /tmp/tarfs.test:/t:ro ubuntu:26.04 /t -test.run 'FUSE|TestView_'
+```
+`--device /dev/fuse` needs the node to exist where the container runtime runs, and the test binary is dynamically linked, so the image's libc must be compatible with the build host's.  The snapshotter mounts with `DirectMount`, so `fuse3` does not need to be installed in that container; the `fusermount3` fallback (for non-root runs) does need it.
 
 ## gsip (gzip random-access) notes
 

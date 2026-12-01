@@ -14,3 +14,5 @@
 - cache the resolved `buildLayerStack` result (the `[]fs.FS` slice) in the snapshotter process so repeated `docker run` of the same image skips the manifest walk + blob-opening round on subsequent starts; the e2e benchmark shows ~1.2s per-container overhead vs overlay's ~200ms, the bulk of which is `buildLayerStack` re-running against the real BoltDB content store and re-opening real gzip layer blobs on every `Prepare`/`View` call -- the micro-benchmarks understated this because they used in-memory content stores and minimal plain-tar blobs; the cache key is `topChainID` (already computed at the start of `buildLayerStack`) and the value is the `[]fs.FS`; invalidation: evict when `Remove` is called for any snapshot in that chain; the cache would not survive process restarts (same limitation as the current in-memory snapshot state)
 
 - come up with a cuter name
+
+- make a `Dockerfile.dind` that makes this trivial to play with

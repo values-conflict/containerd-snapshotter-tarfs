@@ -157,6 +157,9 @@ jobs:
       - name: go test
         run: go test -race -count=1 ./...
 
+      - name: go test -run 'FUSE|TestView_' -v
+        run: go test -race -count=1 -run 'FUSE|TestView_' -v .
+
       - run: go build -o containerd-snapshotter-tarfs .
 
       - name: start snapshotter
@@ -327,5 +330,10 @@ jobs:
           docker run --rm tarfs-buildkit-image cat /tarfs.txt
 
       - name: snapshotter log
-        run: sudo cat /tmp/snapshotter.log
-        if: failure()
+        run: |
+          if [ -e /tmp/snapshotter.log ]; then
+            sudo cat /tmp/snapshotter.log
+          else
+            echo >&2 'warning: /tmp/snapshotter.log does not exist (the snapshotter never started)'
+          fi
+        if: always()

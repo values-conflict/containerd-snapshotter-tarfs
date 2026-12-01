@@ -188,5 +188,10 @@ jobs:
           jq --slurp --raw-output 'include "e2e-tests"; { tarfs: .[0], overlay: .[1] } | summary' e2e-tests-{tarfs,overlay}.json | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: snapshotter log
-        run: sudo cat /tmp/snapshotter.log
-        if: failure()
+        run: |
+          if [ -e /tmp/snapshotter.log ]; then
+            sudo cat /tmp/snapshotter.log
+          else
+            echo >&2 'warning: /tmp/snapshotter.log does not exist (the snapshotter never started)'
+          fi
+        if: always()

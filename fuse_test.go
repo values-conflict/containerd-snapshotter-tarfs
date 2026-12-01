@@ -24,7 +24,7 @@ func checkFUSE(tb testing.TB) {
 	}
 }
 
-// skipUnlessFUSEMounts skips the test unless a trivial FUSE mount actually works in this environment.  Unlike checkFUSE this does not require a fusermount binary: DirectMount only needs access to /dev/fuse and CAP_SYS_ADMIN, and the snapshotter's own mounts rely on that.
+// skipUnlessFUSEMounts skips the test unless a trivial FUSE mount actually works in this environment.  Unlike checkFUSE this does not require a fusermount binary: DirectMount only needs access to /dev/fuse and CAP_SYS_ADMIN, and the snapshotter's own mounts rely on that.  The probe must use the same mount options as the snapshotter's real mount (see buildMount) so that it skips exactly where View cannot mount -- notably AllowOther, which the fusermount fallback (non-root) refuses unless /etc/fuse.conf sets user_allow_other.
 func skipUnlessFUSEMounts(tb testing.TB) {
 	tb.Helper()
 	probe := makeTar(tb, []struct{ name, body string }{{"probe", ""}})
@@ -33,6 +33,7 @@ func skipUnlessFUSEMounts(tb testing.TB) {
 			FsName:      "tarfs-probe",
 			Name:        "tarfs-probe",
 			DirectMount: true,
+			AllowOther:  true,
 		},
 	})
 	if err != nil {

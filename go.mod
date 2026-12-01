@@ -1,6 +1,6 @@
 module github.com/values-conflict/containerd-snapshotter-tarfs
 
-go 1.26.9
+go 1.26.11
 
 require (
 	github.com/containerd/containerd/api v1.11.1
@@ -9,7 +9,7 @@ require (
 	github.com/cpuguy83/go2fuse v0.0.0-20260702193639-dd8684cea22d
 	github.com/hanwen/go-fuse/v2 v2.10.1
 	github.com/jonjohnsonjr/targz v0.0.0-20260728231133-68d42126ccd1
-	github.com/klauspost/compress v1.18.6
+	github.com/klauspost/compress v1.20.2
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
 	google.golang.org/grpc v1.83.2

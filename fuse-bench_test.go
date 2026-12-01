@@ -19,7 +19,7 @@ import (
 //
 //	go test -bench=BenchmarkFUSEMount -exec "unshare --user --map-root-user --mount" ./...
 func BenchmarkFUSEMount(b *testing.B) {
-	checkFUSE(b)
+	skipUnlessFUSEMounts(b)
 
 	for _, depth := range []int{1, 5, 10, 20} {
 		b.Run(fmt.Sprintf("depth=%d", depth), func(b *testing.B) {

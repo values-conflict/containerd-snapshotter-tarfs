@@ -4,8 +4,8 @@ import (
 	"context"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,17 +14,7 @@ import (
 	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
-// checkFUSE skips the test if FUSE mounting is not available in this environment (no fusermount/fusermount3, or insufficient privileges).
-func checkFUSE(tb testing.TB) {
-	tb.Helper()
-	if _, err := exec.LookPath("fusermount3"); err != nil {
-		if _, err := exec.LookPath("fusermount"); err != nil {
-			tb.Skip("FUSE not available: neither fusermount nor fusermount3 found (install fuse3 package)")
-		}
-	}
-}
-
-// skipUnlessFUSEMounts skips the test unless a trivial FUSE mount actually works in this environment.  Unlike checkFUSE this does not require a fusermount binary: DirectMount only needs access to /dev/fuse and CAP_SYS_ADMIN, and the snapshotter's own mounts rely on that.  The probe must use the same mount options as the snapshotter's real mount (see buildMount) so that it skips exactly where View cannot mount -- notably AllowOther, which the fusermount fallback (non-root) refuses unless /etc/fuse.conf sets user_allow_other.
+// skipUnlessFUSEMounts skips the test unless a trivial FUSE mount actually works in this environment.  It does not require a fusermount binary: DirectMount only needs access to /dev/fuse and CAP_SYS_ADMIN, and the snapshotter's own mounts rely on that.  The probe must use the same mount options as the snapshotter's real mount (see buildMount) so that it skips exactly where View cannot mount -- notably AllowOther, which the fusermount fallback (non-root) refuses unless /etc/fuse.conf sets user_allow_other.
 func skipUnlessFUSEMounts(tb testing.TB) {
 	tb.Helper()
 	probe := makeTar(tb, []struct{ name, body string }{{"probe", ""}})
@@ -43,7 +33,7 @@ func skipUnlessFUSEMounts(tb testing.TB) {
 }
 
 func TestFUSEMount_singleLayer(t *testing.T) {
-	checkFUSE(t)
+	skipUnlessFUSEMounts(t)
 
 	layer := makeTar(t, []struct{ name, body string }{
 		{"etc/", ""},
@@ -146,5 +136,65 @@ func TestView_servesLayersViaFUSE(t *testing.T) {
 	removed = true
 	if _, err := os.Stat(src); !os.IsNotExist(err) {
 		t.Errorf("mountpoint %q still present after Remove (stat err: %v)", src, err)
+	}
+}
+
+// TestPrepare_dirFailureUnmounts covers a Prepare whose FUSE mount succeeds but whose upper/work directory creation then fails: the snapshot is never created, so nothing else would ever unmount the FUSE filesystem or remove what was set up.
+func TestPrepare_dirFailureUnmounts(t *testing.T) {
+	skipUnlessFUSEMounts(t)
+
+	for _, tc := range []struct {
+		name string
+		// state subdirectory that is replaced by a regular file so creating anything beneath it fails
+		blocked string
+		// whether the upper dir is expected to have been created (and so must have been removed again)
+		upperCreated bool
+	}{
+		{"upper", "upper", false},
+		{"work", "work", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fx := buildStackFixture(t, 1, true)
+			root := t.TempDir()
+			sn, err := NewSnapshotter(ctx, root, fx.sn.cs)
+			if err != nil {
+				t.Fatalf("NewSnapshotter: %v", err)
+			}
+			if err := os.Remove(filepath.Join(root, tc.blocked)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, tc.blocked), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			key := "default/2/active"
+			mountpoint := filepath.Join(root, "mounts", keyPath(key))
+
+			if _, err := sn.Prepare(ctx, key, "default/1/"+fx.topChainID); err == nil {
+				_ = sn.Remove(ctx, key)
+				t.Fatal("Prepare succeeded, want an error")
+			}
+
+			sn.mu.Lock()
+			_, tracked := sn.mounts[key]
+			sn.mu.Unlock()
+			if tracked {
+				t.Errorf("failed Prepare left %q in sn.mounts", key)
+			}
+			if _, err := os.Stat(mountpoint); !os.IsNotExist(err) {
+				t.Errorf("mountpoint %q still present after failed Prepare (stat err: %v)", mountpoint, err)
+			}
+			if mi, err := os.ReadFile("/proc/self/mountinfo"); err != nil {
+				t.Errorf("reading mountinfo: %v", err)
+			} else if strings.Contains(string(mi), " "+mountpoint+" ") {
+				t.Errorf("FUSE filesystem still mounted at %q after failed Prepare", mountpoint)
+			}
+			if tc.upperCreated {
+				if _, err := os.Stat(filepath.Join(root, "upper", keyPath(key))); !os.IsNotExist(err) {
+					t.Errorf("upper dir still present after failed Prepare (stat err: %v)", err)
+				}
+			}
+		})
 	}
 }

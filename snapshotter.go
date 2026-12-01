@@ -475,10 +475,14 @@ func (s *Snapshotter) buildMount(ctx context.Context, key string, kind snapshots
 	if kind == snapshots.KindActive {
 		upperDir := filepath.Join(s.root, "upper", keyPath(key))
 		workDir := filepath.Join(s.root, "work", keyPath(key))
+		// the snapshot is not created if we fail from here on, so nothing else will ever unmount or clean up after it
 		if err := os.MkdirAll(upperDir, 0o755); err != nil {
+			s.stopMount(am)
 			return nil, fmt.Errorf("creating upper dir: %w", err)
 		}
 		if err := os.MkdirAll(workDir, 0o711); err != nil {
+			s.stopMount(am)
+			_ = os.Remove(upperDir)
 			return nil, fmt.Errorf("creating work dir: %w", err)
 		}
 		am.upperDir = upperDir

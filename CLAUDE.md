@@ -124,10 +124,10 @@ The anchor for all processes is `unshare --user --map-root-user --mount`.  ALL p
 $ go test -exec "unshare --user --map-root-user --mount" ./...
 ```
 
-**When `/dev/fuse` is not usable:** some environments (for example containers whose device allowlist omits `/dev/fuse`) refuse to open it even as root, so entering a user namespace does not help and the FUSE-dependent tests (`TestFUSEMount_singleLayer`, `TestView_servesLayersViaFUSE`) skip themselves.  To exercise them anyway, build the test binary and run it somewhere the device is available, for example in a container that is given the device and `CAP_SYS_ADMIN`:
+**When `/dev/fuse` is not usable:** some environments (for example containers whose device allowlist omits `/dev/fuse`) refuse to open it even as root, so entering a user namespace does not help and the FUSE-dependent tests (`TestFUSEMount_singleLayer`, `TestView_servesLayersViaFUSE`, `TestPrepare_dirFailureUnmounts`) skip themselves.  To exercise them anyway, build the test binary and run it somewhere the device is available, for example in a container that is given the device and `CAP_SYS_ADMIN`:
 ```console
 $ go test -c -o /tmp/tarfs.test .
-$ docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --volume /tmp/tarfs.test:/t:ro ubuntu:26.04 /t -test.run 'FUSE|TestView_'
+$ docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --volume /tmp/tarfs.test:/t:ro ubuntu:26.04 /t -test.run 'FUSE|TestView_|TestPrepare_'
 ```
 `--device /dev/fuse` needs the node to exist where the container runtime runs, and the test binary is dynamically linked, so the image's libc must be compatible with the build host's.  The snapshotter mounts with `DirectMount`, so `fuse3` does not need to be installed in that container; the `fusermount3` fallback (for non-root runs) does need it.
 

@@ -16,3 +16,6 @@
 - come up with a cuter name
 
 - make a `Dockerfile.dind` that makes this trivial to play with
+  - a first attempt worked end to end but was too janky to keep; it needed three long-lived processes (snapshotter, `containerd`, `dockerd`) held together by a bash entrypoint that polls for sockets, with no supervision if one dies
+  - `docker:dind` ships no `containerd` binary, only the shim, so it had to come from `apk add containerd` at whatever version Alpine packages
+  - overlayfs refuses an `upperdir` on another overlayfs, so Prepare fails with an opaque `invalid argument` unless the snapshotter state dir is a `VOLUME`; a symptom of the overlayfs dependency in the first entry

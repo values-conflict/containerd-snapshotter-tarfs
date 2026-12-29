@@ -26,8 +26,8 @@ jobs:
     name: Go
     runs-on: ubuntu-26.04
     steps:
-      - uses: tianon/actions/checkout/composite@f7414637108a155a422f9894dc1e0a9990892dfc # HEAD
-      - uses: tianon/actions/setup-go@f7414637108a155a422f9894dc1e0a9990892dfc # HEAD
+      - uses: tianon/actions/checkout/composite@d8d44a0cb539901299621be2ade689fb352f6722 # HEAD
+      - uses: tianon/actions/setup-go@d8d44a0cb539901299621be2ade689fb352f6722 # HEAD
         with:
           go-version-file: go.mod
 
@@ -71,8 +71,8 @@ jobs:
     name: E2E
     runs-on: ubuntu-26.04
     steps:
-      - uses: tianon/actions/checkout/composite@f7414637108a155a422f9894dc1e0a9990892dfc # HEAD
-      - uses: tianon/actions/setup-go@f7414637108a155a422f9894dc1e0a9990892dfc # HEAD
+      - uses: tianon/actions/checkout/composite@d8d44a0cb539901299621be2ade689fb352f6722 # HEAD
+      - uses: tianon/actions/setup-go@d8d44a0cb539901299621be2ade689fb352f6722 # HEAD
         with:
           go-version-file: go.mod
 

@@ -27,11 +27,11 @@ jobs:
       contents: write       # to push the branch
       pull-requests: write  # to open the pull request (the repository setting "Allow GitHub Actions to create and approve pull requests" has to be on)
     steps:
-      - uses: tianon/actions/checkout/composite@f7414637108a155a422f9894dc1e0a9990892dfc # HEAD
+      - uses: tianon/actions/checkout/composite@d8d44a0cb539901299621be2ade689fb352f6722 # HEAD
 
       # the newest Go, whatever go.mod says: setup-go sets `GOTOOLCHAIN=local`, so this has to be new enough to build govuln-mvs and to write whatever `go` line the fix needs
       # what gets judged is unaffected, since govuln-mvs scans with the Go that the `go` line names
-      - uses: tianon/actions/setup-go@f7414637108a155a422f9894dc1e0a9990892dfc # HEAD
+      - uses: tianon/actions/setup-go@d8d44a0cb539901299621be2ade689fb352f6722 # HEAD
         with:
           go-version: stable
 

@@ -1,0 +1,113 @@
+name: govuln-mvs
+
+on:
+  schedule:
+    # advisories are published, and Go releases fix them, without anything in this repository changing, so this is how those get noticed
+    - cron: 29 7 * * 1
+      timezone: America/Los_Angeles   # ~7:29am PT
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: 'bash -Eeuo pipefail -x {0}'
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+
+  update:
+    name: update
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # to push the branch
+      pull-requests: write  # to open the pull request (the repository setting "Allow GitHub Actions to create and approve pull requests" has to be on)
+    steps:
+      - uses: tianon/actions/checkout/composite@f7414637108a155a422f9894dc1e0a9990892dfc # HEAD
+
+      # the newest Go, whatever go.mod says: setup-go sets `GOTOOLCHAIN=local`, so this has to be new enough to build govuln-mvs and to write whatever `go` line the fix needs
+      # what gets judged is unaffected, since govuln-mvs scans with the Go that the `go` line names
+      - uses: tianon/actions/setup-go@f7414637108a155a422f9894dc1e0a9990892dfc # HEAD
+        with:
+          go-version: stable
+
+      - run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+      # installed rather than `go run`, which flattens every non-zero exit status to 1
+      - run: go install github.com/values-conflict/govuln-mvs@main
+
+      - name: govuln-mvs -w
+        id: fix
+        run: |
+          status=0
+          "$(go env GOPATH)/bin/govuln-mvs" -w > "$RUNNER_TEMP/report" || status=$?
+          cat "$RUNNER_TEMP/report"
+
+          # 0 is clean and 4 is "some of it needs a person"; anything else is the tool failing, which should stop everything here
+          case "$status" in
+              0|4) ;;
+              *) exit "$status" ;;
+          esac
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+
+          if git diff --quiet; then
+              exit 0
+          fi
+          {
+              echo 'Update `go.mod` to fix vulnerabilities this module reaches'
+              echo
+              echo '`govuln-mvs -w`, run on this module, changed only what the confirmed call paths to these advisories require, and then re-scanned.'
+              echo
+              echo '```text'
+              cat "$RUNNER_TEMP/report"
+              echo '```'
+          } > "$RUNNER_TEMP/message"
+          git commit --all --file "$RUNNER_TEMP/message"
+          echo 'fixed=true' >> "$GITHUB_OUTPUT"
+
+      # testing belongs to the CI workflows, which run on this pull request once someone approves their runs
+      - name: push the branch and open a pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch=govuln-mvs
+          title='Update `go.mod` to fix vulnerabilities this module reaches'
+
+          {
+              echo '`govuln-mvs -w`, run on this module, changed `go.mod` as follows and then re-scanned to verify:'
+              echo
+              echo '```text'
+              cat "$RUNNER_TEMP/report"
+              echo '```'
+          } > "$RUNNER_TEMP/body"
+
+          # credentials come from the token through gh, not from the checkout, which deliberately leaves none behind
+          gh auth setup-git
+
+          # the commits are new every run, their dates being part of them, but a pull request that is waiting for review should not be force-pushed when nothing in it would be different
+          if git fetch --quiet origin "refs/heads/$branch" && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse 'FETCH_HEAD^{tree}')" ]; then
+              echo "$branch already has exactly this content; not pushing it again"
+          else
+              git push --force origin "HEAD:refs/heads/$branch"
+          fi
+
+          number="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$number" ]; then
+              # an earlier update is still open: the branch it is on is already as it should be, so only its words can be stale
+              gh pr edit "$number" --title "$title" --body-file "$RUNNER_TEMP/body"
+          else
+              gh pr create --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/body"
+          fi
+        if: steps.fix.outputs.fixed
+
+      # the pull request is for what could be fixed; this is for what could not be, which has to fail somewhere a person will see it
+      - run: |
+          echo '::error title=A person is needed::a vulnerability this module reaches cannot be fixed by editing go.mod; see the govuln-mvs -w report above'
+          exit 1
+        if: steps.fix.outputs.status == '4'

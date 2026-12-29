@@ -60,7 +60,7 @@ jobs:
                   containerd: $versions,
                   # one leg on the previous LTS (Docker, kernel, and AppArmor policy all differ), with the newest containerd; the OS and containerd axes are independent, so there is no need for the full cross product
                   include: [
-                    { os: "ubuntu-24.04", containerd: ($versions | last) }
+                    { os: "ubuntu-24.04", containerd: (del(.rc) | map(.version) | last) }
                   ],
                 },
                 "fail-fast": false,

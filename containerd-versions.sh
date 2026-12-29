@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# regenerates containerd-versions.json: the newest release of each containerd minor worth testing, with the checksums that CI verifies its downloads against
+# regenerates containerd-versions.json: the newest release of each containerd minor worth testing (and, as "rc", any prerelease newer than all of them), with the checksums that CI verifies its downloads against
 
 dir="$(readlink -ve "$BASH_SOURCE")"
 dir="$(dirname "$dir")"
@@ -31,27 +31,32 @@ jq <<<"$supported" --exit-status 'length > 0' > /dev/null
 # https://github.com/containerd/containerd/releases
 tags="$(git ls-remote --refs --tags https://github.com/containerd/containerd.git 'refs/tags/v*')"
 
-# oldest minor first, which is the order the file keeps and what its readers take "newest" to mean
+# oldest minor first and any prerelease last, which is the order the file keeps and what its readers take "newest" to mean
 versions="$(
 	jq <<<"$tags" --raw-input --null-input --raw-output --argjson supported "$supported" '
 		[
 			inputs
-			# releases only, so no "-rc.1", "-beta.0", and friends
-			| capture("\trefs/tags/v(?<version>[0-9]+[.][0-9]+[.][0-9]+)$").version
-			| split(".")
-			| map(tonumber)
+			# releases, and the "-beta.0" and "-rc.1" sort of thing which leads up to them
+			| capture("\trefs/tags/v(?<version>(?<x>[0-9]+)[.](?<y>[0-9]+)[.](?<z>[0-9]+)(-(?<pre>alpha|beta|rc)[.](?<n>[0-9]+))?)$")
+			# a release sorts after every prerelease of the same version
+			| .order = [ (.x, .y, .z | tonumber), ({ alpha: 0, beta: 1, rc: 2 }[.pre // ""] // 3), (.n // "0" | tonumber) ]
 		]
-		| group_by(.[0:2])[]
-		| max
-		# (only what has been released, so not whatever upstream has merely planned)
-		| select(.[0:2] | join(".") | IN(
-			$supported[],
-			# edge cases, kept whether or not upstream still supports them, each with its excuse
-			"1.7", # the oldest this project promises to work with, and its "ctr images pull" goes around the transfer service by default
-			"2.0", # predates "check_platform_supported", so needs its own "unpack_config"
-			empty
-		))
-		| join(".")
+		| (
+			map(select(.pre == null))
+			| group_by(.order[0:2])[]
+			| max_by(.order)
+			# (only what has been released, so not whatever upstream has merely planned)
+			| select(.order[0:2] | join(".") | IN(
+				$supported[],
+				# edge cases, kept whether or not upstream still supports them, each with its excuse
+				"1.7", # the oldest this project supports, if only on a best-effort basis
+				"2.0", # predates "check_platform_supported", so needs its own "unpack_config"
+				empty
+			))
+			| .version
+		),
+		# and a prerelease, but only while it is newer than every release
+		(max_by(.order) | select(.pre) | .version)
 	'
 )"
 [ -n "$versions" ]
@@ -74,7 +79,7 @@ for version in $versions; do
 
 	json="$(
 		jq <<<"$json" --arg version "$version" --argjson arches "$arches" '
-			.[$version | split(".")[0:2] | join(".")] = { version: $version, arches: $arches }
+			.[$version | if contains("-") then "rc" else split(".")[0:2] | join(".") end] = { version: $version, arches: $arches }
 		'
 	)"
 done

@@ -3,7 +3,8 @@ name: containerd-versions
 on:
   schedule:
     # containerd releases without anything in this repository changing, so this is how those releases get noticed
-    - cron: 41 7 * * 1
+    # daily, because a release candidate can be out for as little as a day before its release
+    - cron: 41 7 * * *
       timezone: America/Los_Angeles   # ~7:41am PT
   workflow_dispatch:
 

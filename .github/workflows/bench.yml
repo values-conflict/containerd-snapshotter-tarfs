@@ -83,7 +83,8 @@ jobs:
           dpkgArch="$(dpkg --print-architecture)"
           shell="$(
             jq --raw-output --arg arch "$dpkgArch" '
-              last(.[]).arches[$arch] // error("no containerd for \($arch)")
+              # the newest release and not a prerelease, so that runs stay comparable
+              last(del(.rc) | .[]).arches[$arch] // error("no containerd for \($arch)")
               | "url=\(.url | @sh) sha256=\(.sha256 | @sh)"
             ' containerd-versions.json
           )"

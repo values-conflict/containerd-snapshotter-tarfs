@@ -1,0 +1,100 @@
+name: containerd-versions
+
+on:
+  schedule:
+    # containerd releases without anything in this repository changing, so this is how those releases get noticed
+    - cron: 41 7 * * 1
+      timezone: America/Los_Angeles   # ~7:41am PT
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: 'bash -Eeuo pipefail -x {0}'
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+
+  update:
+    name: update
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # to push the branch
+      pull-requests: write  # to open the pull request (the repository setting "Allow GitHub Actions to create and approve pull requests" has to be on)
+    steps:
+      - uses: tianon/actions/checkout/composite@d8d44a0cb539901299621be2ade689fb352f6722 # HEAD
+
+      - run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+      - run: ./containerd-versions.sh
+
+      - name: commit
+        id: commit
+        run: |
+          if git diff --quiet; then
+              exit 0
+          fi
+
+          # a changed checksum for a release which was already listed means that its files were replaced, which is worth saying loudly
+          jq --null-input --raw-output --argjson old "$(git show HEAD:containerd-versions.json)" --slurpfile new containerd-versions.json '
+              (
+                  $new[0]
+                  | to_entries[]
+                  | $old[.key] as $was
+                  | select(.value != $was)
+                  | if $was == null then
+                      "- `\(.value.version)` is new"
+                  elif .value.version != $was.version then
+                      "- `\($was.version)` to `\(.value.version)`"
+                  else
+                      "- **the published files of `\(.value.version)` changed**"
+                  end
+              ),
+              (
+                  $old
+                  | to_entries[]
+                  | select(.key | in($new[0]) | not)
+                  | "- `\(.value.version)` is no longer tested"
+              )
+          ' > "$RUNNER_TEMP/changes"
+          {
+              echo 'Update the containerd versions under test'
+              echo
+              cat "$RUNNER_TEMP/changes"
+          } > "$RUNNER_TEMP/message"
+          git commit --all --file "$RUNNER_TEMP/message"
+          echo 'changed=true' >> "$GITHUB_OUTPUT"
+
+      # testing belongs to the CI workflows, which run on this pull request once someone approves their runs
+      - name: push the branch and open a pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch=containerd-versions
+          title='Update the containerd versions under test'
+
+          # credentials come from the token through gh, not from the checkout, which deliberately leaves none behind
+          gh auth setup-git
+
+          # the commits are new every run, their dates being part of them, but a pull request that is waiting for review should not be force-pushed when nothing in it would be different
+          if git fetch --quiet origin "refs/heads/$branch" && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse 'FETCH_HEAD^{tree}')" ]; then
+              echo "$branch already has exactly this content; not pushing it again"
+          else
+              git push --force origin "HEAD:refs/heads/$branch"
+          fi
+
+          number="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$number" ]; then
+              # an earlier update is still open: the branch it is on is already as it should be, so only its words can be stale
+              gh pr edit "$number" --title "$title" --body-file "$RUNNER_TEMP/changes"
+          else
+              gh pr create --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/changes"
+          fi
+        if: steps.commit.outputs.changed

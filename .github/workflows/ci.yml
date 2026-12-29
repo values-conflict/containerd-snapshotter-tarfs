@@ -43,24 +43,39 @@ jobs:
       - name: staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.7.0 ./...
 
+  generate-jobs:
+    name: Generate Jobs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: tianon/actions/checkout/composite@d8d44a0cb539901299621be2ade689fb352f6722 # HEAD
+      - id: generate-jobs
+        name: Generate Jobs
+        run: |
+          strategy="$(
+            jq --compact-output '
+              map(.version) as $versions
+              | {
+                matrix: {
+                  os: [ "ubuntu-26.04" ],
+                  containerd: $versions,
+                  # one leg on the previous LTS (Docker, kernel, and AppArmor policy all differ), with the newest containerd; the OS and containerd axes are independent, so there is no need for the full cross product
+                  include: [
+                    { os: "ubuntu-24.04", containerd: ($versions | last) }
+                  ],
+                },
+                "fail-fast": false,
+              }
+            ' containerd-versions.json
+          )"
+          tee <<<"strategy=$strategy" --append "$GITHUB_OUTPUT"
+    outputs:
+      strategy: ${{ steps.generate-jobs.outputs.strategy }}
+
   test:
+    needs: generate-jobs
     name: test (${{ matrix.os }}, ${{ matrix.containerd }})
     runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os:
-          - ubuntu-26.04
-        containerd:
-          - 1.7.32
-          - 2.0.9
-          - 2.1.8
-          - 2.2.4
-          - 2.3.2
-        include:
-          # one leg on the previous LTS (Docker, kernel, and AppArmor policy all differ); the OS and containerd axes are independent, so there is no need for the full cross product
-          - os: ubuntu-24.04
-            containerd: 2.3.2
-      fail-fast: false
+    strategy: ${{ fromJson(needs.generate-jobs.outputs.strategy) }}
     steps:
       - uses: tianon/actions/checkout/composite@d8d44a0cb539901299621be2ade689fb352f6722 # HEAD
       - uses: tianon/actions/setup-go@d8d44a0cb539901299621be2ade689fb352f6722 # HEAD
@@ -82,28 +97,16 @@ jobs:
           CONTAINERD_VERSION: ${{ matrix.containerd }}
         run: |
           dpkgArch="$(dpkg --print-architecture)"
-          case "$dpkgArch" in
-            amd64) arch='amd64' ;;
-            arm64) arch='arm64' ;;
-            *) echo >&2 "error: unsupported architecture '$dpkgArch'"; exit 1 ;;
-          esac
-          tarball="containerd-${CONTAINERD_VERSION}-linux-${arch}.tar.gz"
-          url="https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/${tarball}"
+          shell="$(
+            jq --raw-output --arg version "$CONTAINERD_VERSION" --arg arch "$dpkgArch" '
+              first(.[] | select(.version == $version) | .arches[$arch] | values) // error("no containerd \($version) for \($arch)")
+              | "url=\(.url | @sh) sha256=\(.sha256 | @sh)"
+            ' containerd-versions.json
+          )"
+          eval "$shell"
+          tarball="${url##*/}"
           cd /tmp
           curl -fsSL "$url" -o "$tarball"
-          case "${CONTAINERD_VERSION}-${arch}" in
-            1.7.32-amd64) sha256='4db81bc7c67ec5e5e38ec43f287e1eab6962035cd1f4a904694700ca40698b03' ;;
-            1.7.32-arm64) sha256='631e7079dba58806e5a03158773030e4ac63c69343afe02e5419fb848485569c' ;;
-            2.0.9-amd64)  sha256='3d2dc5e1f47888b4f8fa30fabf7f1b8ea20e1572c85e20557a3bb8bab81a54a3' ;;
-            2.0.9-arm64)  sha256='fa582638e396f6182348142d642ce65d2efd68f01751d16310446fc8f15fddb2' ;;
-            2.1.8-amd64)  sha256='ad2ed5bca4839109ec271e3ee0285abf36bec450956c5d59a31f1a980e8d71a9' ;;
-            2.1.8-arm64)  sha256='c7c3d64fafbaccb4fb0143c82402db7d6c781e776d818a60fa0df94807814149' ;;
-            2.2.4-amd64)  sha256='62e77f6294e432dca5b56ad7e7d6085b5bbb526ebba0a51d832714f9b04cfdfd' ;;
-            2.2.4-arm64)  sha256='d0897c8e27c96a7b7d4c73e9b278ea9f559dda619d497d88b323a528bd1412c3' ;;
-            2.3.2-amd64)  sha256='75625e6f6595bb95f3fb9c8123a60534af4a8d9b52d7617065967bcefe71a17a' ;;
-            2.3.2-arm64)  sha256='6874adea935300402b7782d63bf58f1bd59a3323d76a9f22f27686001fb8997a' ;;
-            *) echo >&2 "error: no checksum for containerd ${CONTAINERD_VERSION} ${arch}"; exit 1 ;;
-          esac
           sha256sum --check --strict <<<"${sha256}  ${tarball}"
           sudo tar --extract --file "$tarball" --directory /usr/local/bin/ --strip-components=1
 

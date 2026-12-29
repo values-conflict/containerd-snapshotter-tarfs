@@ -1,0 +1,54 @@
+{
+	"1.7": {
+		"version": "1.7.36",
+		"arches": {
+			"amd64": {
+				"url": "https://github.com/containerd/containerd/releases/download/v1.7.36/containerd-1.7.36-linux-amd64.tar.gz",
+				"sha256": "8397454e64fe81d893d26e10f8e393810c15c8ce5b50f6d34bbf1a4d87bfa023"
+			},
+			"arm64": {
+				"url": "https://github.com/containerd/containerd/releases/download/v1.7.36/containerd-1.7.36-linux-arm64.tar.gz",
+				"sha256": "17d4b6e54192bf70ca026519fc266fee82763f56ac969808cb3e878817803b1d"
+			}
+		}
+	},
+	"2.0": {
+		"version": "2.0.15",
+		"arches": {
+			"amd64": {
+				"url": "https://github.com/containerd/containerd/releases/download/v2.0.15/containerd-2.0.15-linux-amd64.tar.gz",
+				"sha256": "f2356b88e683b464d0fb73f1807c091047572551711ed21e59a7ac33f94b12ff"
+			},
+			"arm64": {
+				"url": "https://github.com/containerd/containerd/releases/download/v2.0.15/containerd-2.0.15-linux-arm64.tar.gz",
+				"sha256": "ef13dcc1201589f49152bb849ec4187789c0731f7522fb7ed66c84986c59dbe9"
+			}
+		}
+	},
+	"2.3": {
+		"version": "2.3.9",
+		"arches": {
+			"amd64": {
+				"url": "https://github.com/containerd/containerd/releases/download/v2.3.9/containerd-2.3.9-linux-amd64.tar.gz",
+				"sha256": "53b589b39b35444d712dfc605754adb72b866fe14b09b991706ef50475fa5736"
+			},
+			"arm64": {
+				"url": "https://github.com/containerd/containerd/releases/download/v2.3.9/containerd-2.3.9-linux-arm64.tar.gz",
+				"sha256": "ed7d26cbf312ff51162888821d92170b18f55ed5776a585bf67cecae87c62e26"
+			}
+		}
+	},
+	"2.4": {
+		"version": "2.4.4",
+		"arches": {
+			"amd64": {
+				"url": "https://github.com/containerd/containerd/releases/download/v2.4.4/containerd-2.4.4-linux-amd64.tar.gz",
+				"sha256": "303459653ef8ca12ed05e636a7c0e320e5b801d71db10f66cb65e01add55c39b"
+			},
+			"arm64": {
+				"url": "https://github.com/containerd/containerd/releases/download/v2.4.4/containerd-2.4.4-linux-arm64.tar.gz",
+				"sha256": "e103a31bb430f621cab5491fae107446de4692ca4e4324e12f316a6169c63ed1"
+			}
+		}
+	}
+}

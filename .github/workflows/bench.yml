@@ -78,21 +78,19 @@ jobs:
 
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fuse3
 
-      - name: containerd 2.3.2
+      - name: newest containerd
         run: |
           dpkgArch="$(dpkg --print-architecture)"
-          case "$dpkgArch" in
-            amd64) arch='amd64' ;;
-            arm64) arch='arm64' ;;
-            *) echo >&2 "error: unsupported architecture '$dpkgArch'"; exit 1 ;;
-          esac
-          tarball="containerd-2.3.2-linux-${arch}.tar.gz"
+          shell="$(
+            jq --raw-output --arg arch "$dpkgArch" '
+              last(.[]).arches[$arch] // error("no containerd for \($arch)")
+              | "url=\(.url | @sh) sha256=\(.sha256 | @sh)"
+            ' containerd-versions.json
+          )"
+          eval "$shell"
+          tarball="${url##*/}"
           cd /tmp
-          curl -fsSL "https://github.com/containerd/containerd/releases/download/v2.3.2/${tarball}" -o "$tarball"
-          case "$dpkgArch" in
-            amd64) sha256='75625e6f6595bb95f3fb9c8123a60534af4a8d9b52d7617065967bcefe71a17a' ;;
-            arm64) sha256='6874adea935300402b7782d63bf58f1bd59a3323d76a9f22f27686001fb8997a' ;;
-          esac
+          curl -fsSL "$url" -o "$tarball"
           sha256sum --check --strict <<<"${sha256}  ${tarball}"
           sudo tar --extract --file "$tarball" --directory /usr/local/bin/ --strip-components=1
           sudo mkdir --parents /etc/systemd/system/containerd.service.d

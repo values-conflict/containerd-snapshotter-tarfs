@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,15 +56,16 @@ type Snapshotter struct {
 	kinds        sync.Map                // backend key → snapshots.Kind
 	layerChains  sync.Map                // backend key → topChainID (View/Active with parents only)
 	parentChains sync.Map                // newChainID → parentChainID (for docker commit/build layers whose manifest isn't labeled)
-	upperDirs    sync.Map                // committed snapshot name → upperDir path; set when an active snapshot with changes is committed so Views of it can serve the changes
+	upperDirs    sync.Map                // committed snapshot name → []string, its upper dir and those of the committed snapshots beneath it, bottom first, so that Views of it and snapshots on top of it can serve the changes
 }
 
 // activeMount tracks a live FUSE server for a single snapshot.
 type activeMount struct {
-	server     *fuse.Server
-	mountpoint string // FUSE mount directory; empty when the snapshot has no parent layer chain to mount
-	upperDir   string // non-empty for writable (KindActive) snapshots
-	workDir    string // overlay workdir for writable snapshots
+	server      *fuse.Server
+	mountpoint  string   // FUSE mount directory; empty when the snapshot has no parent layer chain to mount
+	upperDir    string   // non-empty for writable (KindActive) snapshots
+	workDir     string   // overlay workdir for writable snapshots
+	lowerUppers []string // upper dirs of the committed snapshots beneath this one, bottom first
 }
 
 // NewSnapshotter creates a Snapshotter rooted at stateDir using cs for layer blob access.  stateDir will be created if it does not exist.
@@ -127,7 +129,7 @@ func (s *Snapshotter) Mounts(ctx context.Context, key string) ([]mount.Mount, er
 			return nil, fmt.Errorf("snapshot %q not in memory (process restart requires re-mount): %w", key, errdefs.ErrNotFound)
 		}
 		var err error
-		am, err = s.buildMount(ctx, key, kind, topChainID.(string), "")
+		am, err = s.buildMount(ctx, key, kind, topChainID.(string), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -140,6 +142,17 @@ func (s *Snapshotter) Mounts(ctx context.Context, key string) ([]mount.Mount, er
 }
 
 func (s *Snapshotter) Commit(ctx context.Context, name, key string, opts ...snapshots.Opt) error {
+	s.mu.Lock()
+	am := s.mounts[key]
+	s.mu.Unlock()
+
+	// an upper dir which overlayfs wrote to records deletions its own way, and LayeredFS reads the OCI one; rewrite them before anything else changes, so that a failure leaves the snapshot as it was
+	if am != nil && am.upperDir != "" && am.mountpoint != "" {
+		if err := ociWhiteouts(am.upperDir); err != nil {
+			return fmt.Errorf("committing %q: %w", key, err)
+		}
+	}
+
 	s.kinds.Store(name, snapshots.KindCommitted)
 	s.kinds.Delete(key)
 	// propagate layer chain through init layers (Docker commits an init snapshot on top of the image layers; its committed name isn't a valid chainID digest, but its parent IS)
@@ -154,14 +167,13 @@ func (s *Snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
 	s.layerChains.Delete(key)
 
 	s.mu.Lock()
-	am := s.mounts[key]
 	delete(s.mounts, key)
 	s.mu.Unlock()
 
 	if am != nil {
-		// preserve the upper dir so Views of this committed snapshot can diff it correctly; BuildKit calls Commit before computing the diff blob, then creates a View
+		// preserve the upper dir, and those beneath it, so that Views of this committed snapshot can diff it correctly and further build steps see every earlier one; BuildKit calls Commit before computing the diff blob, then creates a View
 		if am.upperDir != "" {
-			s.upperDirs.Store(name, am.upperDir)
+			s.upperDirs.Store(name, append(slices.Clone(am.lowerUppers), am.upperDir))
 		}
 		s.stopMount(am)
 	}
@@ -179,7 +191,9 @@ func (s *Snapshotter) Remove(ctx context.Context, key string) error {
 	s.kinds.Delete(key)
 	s.layerChains.Delete(key)
 	if v, ok := s.upperDirs.LoadAndDelete(key); ok {
-		_ = os.RemoveAll(v.(string))
+		// only its own: the ones beneath belong to the snapshots beneath, which containerd won't remove while this one exists
+		dirs := v.([]string)
+		_ = os.RemoveAll(dirs[len(dirs)-1])
 	}
 
 	s.mu.Lock()
@@ -407,8 +421,8 @@ func isExtractionKey(key string) bool {
 // For extraction-type snapshots we return empty mounts so containerd extracts the layer tar into a throwaway temp dir (to compute and verify the DiffID) without requiring a bind mount syscall.  The blob stays in the content store and is read at FUSE mount time.
 //
 // For container-serving snapshots (View / non-extraction Prepare) we mount the parent layer chain via FUSE.  If the layer stack cannot be built or the FUSE mount fails, the error is returned and the snapshot is not created -- we never hand back mounts that point at an empty directory, because a container with an empty rootfs fails far from the real cause (runc reporting that the image's entrypoint is "not found in $PATH").
-func (s *Snapshotter) buildMount(ctx context.Context, key string, kind snapshots.Kind, topChainID, committedUpperDir string) (*activeMount, error) {
-	am := &activeMount{}
+func (s *Snapshotter) buildMount(ctx context.Context, key string, kind snapshots.Kind, topChainID string, lowerUppers []string) (*activeMount, error) {
+	am := &activeMount{lowerUppers: lowerUppers}
 
 	extraction := isExtractionKey(key)
 	if extraction && kind == snapshots.KindActive {
@@ -416,17 +430,19 @@ func (s *Snapshotter) buildMount(ctx context.Context, key string, kind snapshots
 		return am, nil
 	}
 
-	if topChainID != "" && !extraction {
-		pctx := propagateNamespace(ctx)
-
-		fsLayers, err := s.buildLayerStack(pctx, topChainID)
-		if err != nil {
-			return nil, fmt.Errorf("building layer stack for %q (chain %s): %w", key, topChainID, err)
+	if (topChainID != "" || len(lowerUppers) > 0) && !extraction {
+		var fsLayers []fs.FS
+		if topChainID != "" {
+			var err error
+			fsLayers, err = s.buildLayerStack(propagateNamespace(ctx), topChainID)
+			if err != nil {
+				return nil, fmt.Errorf("building layer stack for %q (chain %s): %w", key, topChainID, err)
+			}
 		}
 
-		// committedUpperDir (if set) is the top layer: content written by a build container whose active snapshot was committed before BuildKit computed its diff blob
-		if committedUpperDir != "" {
-			fsLayers = append(fsLayers, os.DirFS(committedUpperDir)) // top layer goes at end (bottom-first)
+		// what earlier build steps wrote goes on top: their snapshots were committed, possibly before BuildKit computed any diff blob of them
+		for _, dir := range lowerUppers {
+			fsLayers = append(fsLayers, os.DirFS(dir)) // top layer goes at end (bottom-first)
 		}
 
 		// buildLayerStack returns bottom-first; LayeredFS wants top-first
@@ -437,7 +453,7 @@ func (s *Snapshotter) buildMount(ctx context.Context, key string, kind snapshots
 		}
 
 		var merged fs.FS
-		if len(fsLayers) == 1 {
+		if len(fsLayers) == 1 && len(lowerUppers) == 0 { // (a lone upper dir still needs LayeredFS to hide its whiteout files)
 			merged = fsLayers[0]
 		} else {
 			merged = &LayeredFS{layers: fsLayers}
@@ -510,13 +526,13 @@ func (s *Snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
 		}
 	}
 
-	// if the parent is a committed snapshot that preserved an upper dir (BuildKit build containers), include that dir as the top layer so Views used for diff computation see the changes
-	committedUpperDir := ""
+	// if the parent is a committed snapshot that preserved upper dirs (BuildKit build containers), include them as the top layers so Views used for diff computation, and the steps which follow, see the changes
+	var lowerUppers []string
 	if v, ok := s.upperDirs.Load(parent); ok {
-		committedUpperDir = v.(string)
+		lowerUppers = v.([]string)
 	}
 
-	am, err := s.buildMount(ctx, key, kind, topChainID, committedUpperDir)
+	am, err := s.buildMount(ctx, key, kind, topChainID, lowerUppers)
 	if err != nil {
 		s.kinds.Delete(key)
 		s.layerChains.Delete(key)

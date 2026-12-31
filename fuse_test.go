@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/containerd/v2/core/mount"
 	go2fuse "github.com/cpuguy83/go2fuse"
 	gofusefs "github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
@@ -88,6 +89,56 @@ func TestFUSEMount_singleLayer(t *testing.T) {
 	}
 	if info.Mode()&fs.ModeType != 0 {
 		t.Errorf("hello should be a regular file, got mode %v", info.Mode())
+	}
+}
+
+// A build commits each step's snapshot and prepares the next one on top of it, without making layer blobs in between, so every earlier step has to still be there.
+func TestPrepare_stacksCommittedUppers(t *testing.T) {
+	skipUnlessFUSEMounts(t)
+
+	ctx := context.Background()
+	fx := buildStackFixture(t, 1, true)
+	sn, err := NewSnapshotter(ctx, t.TempDir(), fx.sn.cs)
+	if err != nil {
+		t.Fatalf("NewSnapshotter: %v", err)
+	}
+	t.Cleanup(func() { _ = sn.Close() })
+
+	// option returns the value of one of an overlay mount's "name=value" options
+	option := func(mounts []mount.Mount, name string) string {
+		for _, o := range mounts[0].Options {
+			if value, ok := strings.CutPrefix(o, name+"="); ok {
+				return value
+			}
+		}
+		t.Fatalf("no %q option in %+v", name, mounts)
+		return ""
+	}
+
+	parent := "default/1/" + fx.topChainID
+	for _, name := range []string{"one", "two"} {
+		active := "default/2/" + name + "-active"
+		mounts, err := sn.Prepare(ctx, active, parent)
+		if err != nil {
+			t.Fatalf("Prepare %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(option(mounts, "upperdir"), name), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		parent = "default/2/" + name
+		if err := sn.Commit(ctx, parent, active); err != nil {
+			t.Fatalf("Commit %s: %v", name, err)
+		}
+	}
+
+	mounts, err := sn.Prepare(ctx, "default/3/three", parent)
+	if err != nil {
+		t.Fatalf("Prepare three: %v", err)
+	}
+	for _, name := range []string{"l0/f", "one", "two"} {
+		if _, err := os.Stat(filepath.Join(option(mounts, "lowerdir"), name)); err != nil {
+			t.Errorf("third step: %v", err)
+		}
 	}
 }
 

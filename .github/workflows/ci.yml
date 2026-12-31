@@ -322,6 +322,19 @@ jobs:
           EOF
           docker run --rm tarfs-buildkit-image cat /tarfs.txt
 
+      # what a build step writes, and what it deletes, has to reach both the following steps and the finished image
+      - name: docker build (several steps, with deletions)
+        run: |
+          for buildkit in 0 1; do
+            DOCKER_BUILDKIT="$buildkit" docker build --no-cache --tag tarfs-steps-image - << 'EOF'
+          FROM bash:latest
+          RUN echo one > /one
+          RUN echo two > /two && rm /etc/os-release && rm -rf /etc/apk && mkdir /etc/apk
+          RUN cat /one /two && test ! -e /etc/os-release
+          EOF
+            docker run --rm tarfs-steps-image sh -ec 'test -f /one; test -f /two; test ! -e /etc/os-release; test -z "$(ls -A /etc/apk)"'
+          done
+
       - name: snapshotter log
         run: |
           if [ -e /tmp/snapshotter.log ]; then

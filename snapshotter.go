@@ -10,7 +10,6 @@ import (
 	"io"
 	"io/fs"
 	"log"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,10 +25,6 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-
-	go2fuse "github.com/cpuguy83/go2fuse"
-	gofusefs "github.com/hanwen/go-fuse/v2/fs"
-	"github.com/hanwen/go-fuse/v2/fuse"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -53,21 +48,25 @@ type Snapshotter struct {
 	cs   content.Store
 
 	mu           sync.Mutex
-	mounts       map[string]*activeMount // backend key → live FUSE mount
+	mounts       map[string]*activeMount // backend key → what the snapshot is made of
 	kinds        sync.Map                // backend key → snapshots.Kind
 	layerChains  sync.Map                // backend key → topChainID (View/Active with parents only)
 	parentChains sync.Map                // newChainID → parentChainID (for docker commit/build layers whose manifest isn't labeled)
 	upperDirs    sync.Map                // committed snapshot name → []string, its upper dir and those of the committed snapshots beneath it, bottom first, so that Views of it and snapshots on top of it can serve the changes
 	layers       sync.Map                // layerKey → *cachedLayer
+
+	imageMountsMu sync.Mutex
+	imageMounts   map[chainKey]*imageMount                               // the image layers mounted now, in use or idle
+	mountFS       func(mountpoint string, fsys fs.FS) (unmounter, error) // [mountFUSE], except in tests
+	idleTimeout   time.Duration                                          // [idleMountTimeout], except in tests
 }
 
-// activeMount tracks a live FUSE server for a single snapshot.
+// activeMount tracks what a single snapshot is made of.
 type activeMount struct {
-	server      *fuse.Server
-	mountpoint  string   // FUSE mount directory; empty when the snapshot has no parent layer chain to mount
-	upperDir    string   // non-empty for writable (KindActive) snapshots
-	workDir     string   // overlay workdir for writable snapshots
-	lowerUppers []string // upper dirs of the committed snapshots beneath this one, bottom first
+	image       *imageMount // nil when the snapshot has no parent layer chain
+	upperDir    string      // non-empty for writable (KindActive) snapshots
+	workDir     string      // overlay workdir for writable snapshots
+	lowerUppers []string    // upper dirs of the committed snapshots beneath this one, bottom first
 }
 
 // NewSnapshotter creates a Snapshotter rooted at stateDir using cs for layer blob access.  stateDir will be created if it does not exist, and emptied if it is from before a reboot.
@@ -84,7 +83,14 @@ func NewSnapshotter(ctx context.Context, stateDir string, cs content.Store) (*Sn
 			return nil, fmt.Errorf("creating state dir %q: %w", filepath.Join(stateDir, sub), err)
 		}
 	}
-	return &Snapshotter{root: stateDir, cs: cs, mounts: map[string]*activeMount{}}, nil
+	return &Snapshotter{
+		root:        stateDir,
+		cs:          cs,
+		mounts:      map[string]*activeMount{},
+		imageMounts: map[chainKey]*imageMount{},
+		mountFS:     mountFUSE,
+		idleTimeout: idleMountTimeout,
+	}, nil
 }
 
 // emptyAfterReboot removes what an earlier boot left in stateDir, which nothing can be using, and which would otherwise pile up: the upper dirs hold whatever containers write, so stateDir is on disk rather than on a tmpfs which would have forgotten them by itself.
@@ -116,10 +122,10 @@ func emptyAfterReboot(stateDir string, bootID []byte) error {
 }
 
 // keyPath converts a snapshot key to a path-safe directory basename.
-// Snapshot keys may contain slashes, colons, and other characters unsuitable for paths.
+// Snapshot keys may contain slashes, colons, and other characters unsuitable for paths.  The name is kept short because every upper dir of a stack goes into the one page which mount options are limited to.
 func keyPath(key string) string {
 	sum := sha256.Sum256([]byte(key))
-	return fmt.Sprintf("%x", sum)
+	return fmt.Sprintf("%x", sum[:16])
 }
 
 // --- snapshots.Snapshotter interface ---
@@ -182,13 +188,6 @@ func (s *Snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
 	s.mu.Lock()
 	am := s.mounts[key]
 	s.mu.Unlock()
-
-	// an upper dir which overlayfs wrote to records deletions its own way, and LayeredFS reads the OCI one; rewrite them before anything else changes, so that a failure leaves the snapshot as it was
-	if am != nil && am.upperDir != "" && am.mountpoint != "" {
-		if err := ociWhiteouts(am.upperDir); err != nil {
-			return fmt.Errorf("committing %q: %w", key, err)
-		}
-	}
 
 	s.kinds.Store(name, snapshots.KindCommitted)
 	s.kinds.Delete(key)
@@ -268,6 +267,7 @@ func (s *Snapshotter) Close() error {
 		s.stopMount(am)
 	}
 	s.mounts = map[string]*activeMount{}
+	s.closeImageMounts()
 	return nil
 }
 
@@ -457,7 +457,7 @@ func isExtractionKey(key string) bool {
 //
 // For extraction-type snapshots we return empty mounts so containerd extracts the layer tar into a throwaway temp dir (to compute and verify the DiffID) without requiring a bind mount syscall.  The blob stays in the content store and is read at FUSE mount time.
 //
-// For container-serving snapshots (View / non-extraction Prepare) we mount the parent layer chain via FUSE.  If the layer stack cannot be built or the FUSE mount fails, the error is returned and the snapshot is not created -- we never hand back mounts that point at an empty directory, because a container with an empty rootfs fails far from the real cause (runc reporting that the image's entrypoint is "not found in $PATH").
+// For container-serving snapshots (View / non-extraction Prepare) we mount the parent layer chain via FUSE, or share the mount of it which is already there.  If the layer stack cannot be built or the FUSE mount fails, the error is returned and the snapshot is not created -- we never hand back mounts that point at an empty directory, because a container with an empty rootfs fails far from the real cause (runc reporting that the image's entrypoint is "not found in $PATH").
 func (s *Snapshotter) buildMount(ctx context.Context, key string, kind snapshots.Kind, topChainID string, lowerUppers []string) (*activeMount, error) {
 	am := &activeMount{lowerUppers: lowerUppers}
 
@@ -467,64 +467,13 @@ func (s *Snapshotter) buildMount(ctx context.Context, key string, kind snapshots
 		return am, nil
 	}
 
-	if (topChainID != "" || len(lowerUppers) > 0) && !extraction {
-		var fsLayers []fs.FS
-		if topChainID != "" {
-			var err error
-			fsLayers, err = s.buildLayerStack(propagateNamespace(ctx), topChainID)
-			if err != nil {
-				return nil, fmt.Errorf("building layer stack for %q (chain %s): %w", key, topChainID, err)
-			}
-		}
-
-		// what earlier build steps wrote goes on top: their snapshots were committed, possibly before BuildKit computed any diff blob of them
-		for _, dir := range lowerUppers {
-			fsLayers = append(fsLayers, os.DirFS(dir)) // top layer goes at end (bottom-first)
-		}
-
-		// buildLayerStack returns bottom-first; LayeredFS wants top-first
-		if len(fsLayers) > 1 {
-			for i, j := 0, len(fsLayers)-1; i < j; i, j = i+1, j-1 {
-				fsLayers[i], fsLayers[j] = fsLayers[j], fsLayers[i]
-			}
-		}
-
-		var merged fs.FS
-		if len(fsLayers) == 1 && len(lowerUppers) == 0 { // (a lone upper dir still needs LayeredFS to hide its whiteout files)
-			merged = fsLayers[0]
-		} else {
-			merged = &LayeredFS{layers: fsLayers}
-		}
-
-		mountpoint := filepath.Join(s.root, "mounts", keyPath(key))
-		if err := os.MkdirAll(mountpoint, 0o755); err != nil {
-			return nil, fmt.Errorf("creating mountpoint %q: %w", mountpoint, err)
-		}
-
-		// the tarfs content is immutable (fixed tar archive), so it is safe to
-		// cache FUSE dentries and attrs indefinitely -- the kernel default of 1s
-		// causes ESTALE when overlayfs tries to reconstruct expired dentries via
-		// d_real() without CAP_EXPORT_SUPPORT, breaking ctr run
-		forever := time.Duration(math.MaxInt64)
-		server, err := go2fuse.Mount(mountpoint, merged, &gofusefs.Options{
-			EntryTimeout: &forever,
-			AttrTimeout:  &forever,
-			MountOptions: fuse.MountOptions{
-				// try mount(2) directly and only fall back to fusermount if that fails (we normally run as root, and fusermount3 has been seen refusing mountpoints under our state dir on ubuntu-26.04 runners with "Permission denied")
-				DirectMount: true,
-				AllowOther:  true,
-				FsName:      "tarfs",
-				Name:        "tarfs",
-				// one read at a time per open file, in order: gsip only carries on from a read that starts exactly where an idle decompressor stopped, so the overlapping reads of kernel readahead have it decompress the same data over and over from earlier checkpoints
-				SyncRead: true,
-			},
-		})
+	// only the image's layers are served by FUSE; what earlier build steps wrote stays in their upper dirs, which mountsFor has overlayfs stack on top
+	if topChainID != "" && !extraction {
+		image, err := s.acquireImageMount(propagateNamespace(ctx), topChainID)
 		if err != nil {
-			_ = os.Remove(mountpoint)
-			return nil, fmt.Errorf("mounting FUSE filesystem for %q at %q: %w", key, mountpoint, err)
+			return nil, fmt.Errorf("mounting the image layers for %q (chain %s): %w", key, topChainID, err)
 		}
-		am.server = server
-		am.mountpoint = mountpoint
+		am.image = image
 	}
 
 	if kind == snapshots.KindActive {
@@ -585,50 +534,48 @@ func (s *Snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
 	return s.mountsFor(key, kind, am), nil
 }
 
-// mountsFor returns the []mount.Mount instructions for the given snapshot.
+// mountsFor returns the []mount.Mount instructions for the given snapshot.  Beneath what it writes are the upper dirs of the committed snapshots it is on top of, and beneath those the FUSE mount of its image's layers, all stacked by overlayfs.
 func (s *Snapshotter) mountsFor(key string, kind snapshots.Kind, am *activeMount) []mount.Mount {
 	// extraction snapshot: return empty (nil) mounts -- this is the signal tardiffs uses to identify tarfs extractions; tardiffs returns codes.Unimplemented for non-empty mounts so the diff service falls through to walking for other snapshotters; without tardiffs in [plugins."io.containerd.service.v1.diff-service"] default, the walking differ runs and extracts into a temporary directory under /var/lib/containerd/tmpmounts/ which it then fails to clean up (see core/mount/temp.go WithTempMount, os.Remove vs os.RemoveAll bug)
-	if kind == snapshots.KindActive && am.upperDir == "" && am.mountpoint == "" {
+	if kind == snapshots.KindActive && am.upperDir == "" && am.image == nil {
 		return nil
 	}
 
-	// no FUSE mount (no parents, or FUSE unavailable): use upper dir directly
-	if am.mountpoint == "" {
-		if kind == snapshots.KindActive {
-			return []mount.Mount{{
-				Type:    "bind",
-				Source:  am.upperDir,
-				Options: []string{"rw", "rbind"},
-			}}
-		}
+	// top first, as overlayfs takes them
+	lower := slices.Clone(am.lowerUppers)
+	slices.Reverse(lower)
+	if am.image != nil {
+		lower = append(lower, am.image.mountpoint)
+	}
+
+	bind := func(source, access string) []mount.Mount {
+		return []mount.Mount{{Type: "bind", Source: source, Options: []string{access, "rbind"}}}
+	}
+	overlay := func(options ...string) []mount.Mount {
+		return []mount.Mount{{Type: "overlay", Source: "overlay", Options: append([]string{"lowerdir=" + strings.Join(lower, ":")}, options...)}}
+	}
+
+	switch {
+	case kind == snapshots.KindActive && len(lower) == 0:
+		return bind(am.upperDir, "rw")
+
+	case kind == snapshots.KindActive:
+		// (a FUSE filesystem as an overlayfs lowerdir requires kernel ≥ 5.11)
+		return overlay("upperdir="+am.upperDir, "workdir="+am.workDir)
+
+	case len(lower) == 0:
 		// view with no parents: synthetic empty bind mount
 		emptyDir := filepath.Join(s.root, "mounts", keyPath(key))
 		_ = os.MkdirAll(emptyDir, 0o755)
-		return []mount.Mount{{
-			Type:    "bind",
-			Source:  emptyDir,
-			Options: []string{"ro", "rbind"},
-		}}
-	}
+		return bind(emptyDir, "ro")
 
-	if kind == snapshots.KindView {
-		return []mount.Mount{{
-			Type:    "bind",
-			Source:  am.mountpoint,
-			Options: []string{"ro", "rbind"},
-		}}
-	}
+	case len(lower) == 1:
+		return bind(lower[0], "ro")
 
-	// KindActive with parents: overlayfs on top of the FUSE lowerdir (requires kernel ≥ 5.11 for FUSE as overlayfs lowerdir)
-	return []mount.Mount{{
-		Type:   "overlay",
-		Source: "overlay",
-		Options: []string{
-			fmt.Sprintf("lowerdir=%s", am.mountpoint),
-			fmt.Sprintf("upperdir=%s", am.upperDir),
-			fmt.Sprintf("workdir=%s", am.workDir),
-		},
-	}}
+	default:
+		// without an upperdir, overlayfs is read-only
+		return overlay()
+	}
 }
 
 // openLayerByDiffID finds the blob in the content store for diffID and returns it as an fs.FS.
@@ -1020,12 +967,9 @@ func propagateNamespace(ctx context.Context) context.Context {
 	return namespaces.WithNamespace(ctx, "default")
 }
 
-// stopMount unmounts the FUSE server and removes its mount directory.
+// stopMount gives up what am has mounted.
 func (s *Snapshotter) stopMount(am *activeMount) {
-	if am.server != nil {
-		am.server.Unmount()
-		_ = os.RemoveAll(am.mountpoint)
-		// the cached layers outlive their mounts, but what reading them built up need not
-		s.releaseDecompressors()
+	if am.image != nil {
+		s.releaseImageMount(am.image)
 	}
 }

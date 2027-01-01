@@ -1,23 +1,45 @@
 # input: none
-# output: { image: { testName: { cmd: [ test, command ] } } }
+# output: { image: { testName: { cmd: [ test, command ], inner: boolean } } }
+# (a test is timed from outside, container startup and all, unless it is "inner", in which case it prints how many milliseconds it took)
 def tests:
+	# a command which runs "$script" in a container and prints how long that took
+	def timed($script):
+		[ "bash", "-ec", "start=${EPOCHREALTIME//[!0-9]/}\n\($script)\nend=${EPOCHREALTIME//[!0-9]/}\necho $(( (end - start) / 1000 ))" ]
+	;
 	reduce (
-		[ "bash", "/usr/local/bin/bash" ],
-		[ "golang", "/usr/local/go/bin/go" ],
+		# image, a large file to read, a file of the image's to modify, and a directory tree of its to delete
+		[ "bash", "/usr/local/bin/bash", "/bin/busybox", "/usr/local" ],
+		[ "golang", "/usr/local/go/bin/go", "/usr/local/go/bin/go", "/usr/local/go" ],
 		empty
-	) as $img ({};
-		.[$img[0]] = reduce (
-			[ "echo", "hello" ],
+	) as [ $img, $binary, $modify, $tree ] ({};
+		.[$img] = (
+			reduce (
+				[ "echo", "hello" ],
 
-			"find / -xdev -type f | wc -l",
+				"find / -xdev -type f | wc -l",
 
-			[ "wc", "-c", $img[1] ],
+				[ "wc", "-c", $binary ],
 
-			empty
-		) as $cmd ({};
-			.[$cmd | if type == "array" then join(" ") else . end] = {
-				cmd: ($cmd | if type == "array" then . else [ "sh", "-c", . ] end),
-			}
+				empty
+			) as $cmd ({};
+				.[$cmd | if type == "array" then join(" ") else . end] = {
+					cmd: ($cmd | if type == "array" then . else [ "sh", "-c", . ] end),
+				}
+			)
+			# writing takes little time next to starting a container, so these are timed from inside, which leaves startup out
+			| reduce (
+				[ "write 128 MiB", "dd if=/dev/zero of=/bench bs=1M count=128 status=none" ],
+				[ "create 2000 files", "mkdir /bench; for (( i = 0; i < 2000; i++ )); do echo $i > /bench/$i; done" ],
+				# changing or deleting what came with the image is where a copy-on-write layer has to do the most work
+				[ "append to \($modify)", "echo >> \($modify)" ],
+				[ "rm -rf \($tree)", "rm -rf \($tree)" ],
+				empty
+			) as [ $name, $script ] (.;
+				.[$name] = {
+					cmd: timed($script),
+					inner: true,
+				}
+			)
 		)
 	)
 ;
@@ -56,7 +78,7 @@ def shell:
 
 					"total=0 count=10",
 					"for (( i = 0; i < count; i++ )); do",
-					"\tms=$(_time \($dockerRun) 3> /dev/null)",
+					if .inner then "\tms=$(\($dockerRun))" else "\tms=$(_time \($dockerRun) 3> /dev/null)" end,
 					"\t(( total += ms )) || :",
 					"done",
 					"ms=$(( total / count ))",
@@ -124,6 +146,7 @@ def summary:
 
 	| [
 		"## e2e: \($keys | join(" vs "))",
+		"The write tests (`write`, `create`, `append`, and `rm`) are timed inside the container, so they leave its startup out.",
 
 		(
 			$images[] as $image

@@ -54,7 +54,7 @@ def shell:
 			"exec 3>&2 # copy stderr to fd 3 so we can default 'timed command' output to fd 3 but overwrite it for timings without losing fd 2 for normal error output",
 			"_time() { local start end; start=$(date +%s%N); ( \"$@\" ) >&3; end=$(date +%s%N); echo \"$(( (end - start) / 1000000 ))\"; }",
 			"export ms=0 # will now stay exported for future jq runs, even after modification",
-			@sh "json=\(.[].value = { msPull: 0, msTest: {} } | from_entries + { du: { total: 0 } } | tojson)",
+			@sh "json=\(.[].value = { msPull: 0, msFirstRun: 0, msTest: {} } | from_entries + { du: { total: 0 } } | tojson)",
 			empty
 		]
 		| join("\n")
@@ -66,6 +66,10 @@ def shell:
 			@sh "export img=\($img)",
 			@sh "ms=$(_time docker pull \($img))",
 			"json=$(jq <<<\"$json\" --compact-output '.[env.img].msPull = env.ms')",
+
+			# the first run of an image is timed by itself, since it is the one with anything left to do which only needs doing once
+			@sh "ms=$(_time docker run --rm \($img) echo hello 3> /dev/null)",
+			"json=$(jq <<<\"$json\" --compact-output '.[env.img].msFirstRun = env.ms')",
 
 			(
 				to_entries[]
@@ -138,6 +142,19 @@ def summary:
 		reduce .[] as $a ([]; if IN(.[]; $a) then . else . += [$a] end)
 	;
 
+	# input: a table row, [ label, first, second ]
+	# output: the row, with how many times the second the first is added on the end (blank where the second is under 10, and nothing added where either is unknown)
+	def with_ratio:
+		. + [
+			(.[1] | tonumber?) as $first
+			| (.[2] | tonumber?) as $second
+			| if $second < 10 then "" else
+				($first / $second * 10 | round) as $tenths
+				| "\($tenths / 10 | floor).\($tenths % 10)×"
+			end
+		]
+	;
+
 	keys_unsorted as $keys
 
 	| (
@@ -148,6 +165,7 @@ def summary:
 	| [
 		"## e2e: \($keys | join(" vs "))",
 		"The write tests (`write`, `create`, `append`, and `rm`) are timed inside the container, so they leave its startup out.",
+		"The first run comes straight after the pull.  Ratios are left blank where `\($keys[1])` is under 10 ms.",
 
 		(
 			$images[] as $image
@@ -162,12 +180,14 @@ def summary:
 
 				(
 					[
-						[ "", $keys[] ],
-						[ "---", ($keys[] | "---:") ],
-						[ "pull (ms)", .[$keys[]][$image].msPull // "unk" ],
+						[ "", $keys[], ($keys | join(" / ")) ],
+						[ "---", ($keys[] | "---:"), "---:" ],
+						([ "pull (ms)", .[$keys[]][$image].msPull // "unk" ] | with_ratio),
+						([ "first `echo hello` (ms)", .[$keys[]][$image].msFirstRun // "unk" ] | with_ratio),
 						(
 							$tests[] as $test
 							| [ "avg `\($test)` ×10 (ms)", .[$keys[]][$image].msTest[$test] // "unk" ]
+							| with_ratio
 						),
 						empty
 					]
@@ -181,11 +201,12 @@ def summary:
 		"### `du -bcsx`",
 		(
 			[
-				[ "", $keys[] ],
-				[ "---", ($keys[] | "---:") ],
+				[ "", $keys[], ($keys | join(" / ")) ],
+				[ "---", ($keys[] | "---:"), "---:" ],
 				(
 					([ .[].du | keys_unsorted[] ] | unique_unsorted[]) as $path
 					| [ { total: "total" }[$path] // "`\($path)`", .[$keys[]].du[$path] // "unk" ]
+					| with_ratio
 				),
 				empty
 			]

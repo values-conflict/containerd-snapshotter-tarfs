@@ -137,6 +137,8 @@ $ docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --volume /tmp/tarfs.tes
 
 `tardiffs.Apply` also builds and persists the gsip checkpoint index for gzip blobs as a side effect of computing the diffID, so by the time `openBlobAsFS` runs the gsip index is typically already present.
 
+**Layer cache** (`cache.go`): a layer opened from its saved indices is kept, by namespace and blob digest, for every later mount, because fetching and decoding them is most of the cost of a `Prepare`.  `gsip.Reader` never lets go of a decompressor it has started, so gzip layers are read through `gzipBlob`, which can replace its reader; every unmount does that to all cached layers.  Layers whose blobs are gone are dropped from the cache.
+
 ## Content store access
 
 The proxy snapshotter must connect back to containerd's gRPC socket (not directly open the metadata BoltDB) to read content store labels like `containerd.io/uncompressed`.  Direct BoltDB access would block on containerd's exclusive flock.  The gRPC content proxy requires the containerd namespace in the outgoing gRPC context; `propagateNamespace(ctx)` converts the incoming namespace from the snapshot RPC into an outgoing header for content store calls.

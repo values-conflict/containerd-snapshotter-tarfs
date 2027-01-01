@@ -58,6 +58,7 @@ type Snapshotter struct {
 	layerChains  sync.Map                // backend key → topChainID (View/Active with parents only)
 	parentChains sync.Map                // newChainID → parentChainID (for docker commit/build layers whose manifest isn't labeled)
 	upperDirs    sync.Map                // committed snapshot name → []string, its upper dir and those of the committed snapshots beneath it, bottom first, so that Views of it and snapshots on top of it can serve the changes
+	layers       sync.Map                // layerKey → *cachedLayer
 }
 
 // activeMount tracks a live FUSE server for a single snapshot.
@@ -650,10 +651,16 @@ func (s *Snapshotter) readContentBlob(ctx context.Context, d digest.Digest) ([]b
 	return io.ReadAll(io.NewSectionReader(ra, 0, ra.Size()))
 }
 
-// openBlobAsFS opens the blob at blobDigest from the content store and returns it as an fs.FS backed by tarfs.  When both a gsip checkpoint index (labelGsipIndex) and a tarfs entry index (labelTarfsIndex) are present, the function returns without any decompression; FUSE reads then decompress on demand from the nearest checkpoint.
+// openBlobAsFS opens the blob at blobDigest from the content store and returns it as an fs.FS backed by tarfs.  When both a gsip checkpoint index (labelGsipIndex) and a tarfs entry index (labelTarfsIndex) are present, the function returns without any decompression; FUSE reads then decompress on demand from the nearest checkpoint.  What is opened from saved indices is cached for later calls.
 func (s *Snapshotter) openBlobAsFS(ctx context.Context, blobDigest digest.Digest) (fs.FS, error) {
 	// blob data is immutable (content-addressed); detach from the snapshot RPC context so the ReaderAt outlives it, while preserving gRPC metadata (namespace etc.)
 	pctx := propagateNamespace(context.WithoutCancel(ctx))
+	namespace, _ := namespaces.Namespace(pctx)
+	key := layerKey{namespace, blobDigest}
+	if fsys := s.cachedBlobFS(pctx, key); fsys != nil {
+		return fsys, nil
+	}
+
 	ra, size, err := s.openBlob(pctx, ocispec.Descriptor{Digest: blobDigest})
 	if err != nil {
 		return nil, fmt.Errorf("opening blob %s: %w", blobDigest, err)
@@ -687,13 +694,13 @@ func (s *Snapshotter) openBlobAsFS(ctx context.Context, blobDigest digest.Digest
 			// full fast path: both indices present -- reconstruct fs.FS with zero decompression
 			if gsipRA := s.loadContentBlob(pctx, gsipStr); gsipRA != nil {
 				if tarfsRA := s.loadContentBlob(pctx, tarfsStr); tarfsRA != nil {
-					zr, decErr := gsip.Decode(ra, size, io.NewSectionReader(gsipRA, 0, gsipRA.Size()))
+					gz, decErr := newGzipBlob(ra, size, io.NewSectionReader(gsipRA, 0, gsipRA.Size()))
 					gsipRA.Close()
 					if decErr == nil {
-						fsys, tDecErr := tarfs.Decode(zr, io.NewSectionReader(tarfsRA, 0, tarfsRA.Size()))
+						fsys, tDecErr := tarfs.Decode(gz, io.NewSectionReader(tarfsRA, 0, tarfsRA.Size()))
 						tarfsRA.Close()
 						if tDecErr == nil {
-							return fsys, nil
+							return s.cacheLayer(key, &cachedLayer{fsys: fsys, gzip: gz}), nil
 						}
 						log.Printf("tarfs: tarfs decode for %s failed, rebuilding: %v", blobDigest, tDecErr)
 					} else {
@@ -747,7 +754,7 @@ func (s *Snapshotter) openBlobAsFS(ctx context.Context, blobDigest digest.Digest
 					fsys, decErr := tarfs.Decode(ucRA, io.NewSectionReader(tarfsRA, 0, tarfsRA.Size()))
 					tarfsRA.Close()
 					if decErr == nil {
-						return fsys, nil
+						return s.cacheLayer(key, &cachedLayer{fsys: fsys}), nil
 					}
 					log.Printf("tarfs: tarfs decode for %s failed, rebuilding: %v", blobDigest, decErr)
 				}
@@ -783,7 +790,7 @@ func (s *Snapshotter) openBlobAsFS(ctx context.Context, blobDigest digest.Digest
 				fsys, decErr := tarfs.Decode(ra, io.NewSectionReader(tarfsRA, 0, tarfsRA.Size()))
 				tarfsRA.Close()
 				if decErr == nil {
-					return fsys, nil
+					return s.cacheLayer(key, &cachedLayer{fsys: fsys}), nil
 				}
 				log.Printf("tarfs: tarfs decode for %s failed, rebuilding: %v", blobDigest, decErr)
 			}
@@ -1018,5 +1025,7 @@ func (s *Snapshotter) stopMount(am *activeMount) {
 	if am.server != nil {
 		am.server.Unmount()
 		_ = os.RemoveAll(am.mountpoint)
+		// the cached layers outlive their mounts, but what reading them built up need not
+		s.releaseDecompressors()
 	}
 }

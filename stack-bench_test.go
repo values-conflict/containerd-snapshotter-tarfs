@@ -105,8 +105,9 @@ func buildStackFixture(b testing.TB, depth int, labeled bool) stackFixture {
 }
 
 // BenchmarkBuildLayerStack measures the full buildLayerStack call: OCI manifest walk, config
-// JSON parse, chainID recomputation, and opening each layer blob via tarfs.  This is the cost
-// tarfs pays on every View/Prepare that the overlay snapshotter does not.
+// JSON parse, chainID recomputation, and opening each layer blob via tarfs (which is cached after
+// the first calls).  This is the cost tarfs pays on every View/Prepare that the overlay snapshotter
+// does not.
 //
 // Sub-benchmarks vary stack depth and manifest discoverability:
 //   - labeled: manifest carries containerd.io/gc.ref.content.config; PASS 1 finds it directly

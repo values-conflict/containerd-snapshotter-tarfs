@@ -6,6 +6,8 @@ import (
 	"context"
 	"io"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -182,6 +184,34 @@ type noReadReader struct{ t *testing.T }
 func (r *noReadReader) Read(_ []byte) (int, error) {
 	r.t.Fatal("Read called: fast path should have returned before reaching decompression")
 	return 0, nil
+}
+
+// The state dir is on disk, so what a tmpfs would have dropped at a reboot has to be dropped here, and only then: across a restart, running containers are still using it.
+func TestEmptyAfterReboot(t *testing.T) {
+	dir := t.TempDir()
+	written := filepath.Join(dir, "upper", "container", "file")
+	if err := os.MkdirAll(filepath.Dir(written), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(written, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, step := range []struct {
+		when, bootID string
+		kept         bool
+	}{
+		{"never used by this before", "first", true},
+		{"restarted", "first", true},
+		{"rebooted", "second", false},
+	} {
+		if err := emptyAfterReboot(dir, []byte(step.bootID)); err != nil {
+			t.Fatalf("%s: %v", step.when, err)
+		}
+		if _, err := os.Stat(written); (err == nil) != step.kept {
+			t.Errorf("%s: file kept = %v, want %v", step.when, err == nil, step.kept)
+		}
+	}
 }
 
 // TestIngestDecompressedBlob_sha256DiffID verifies the normal path: known sha256 diffID, blob stored at that address, labels set correctly

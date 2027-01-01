@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -45,7 +46,7 @@ const (
 )
 
 // Snapshotter implements snapshots.Snapshotter by serving OCI image layers directly from the containerd content store via FUSE, without extraction.
-// All persistent state lives in the content store (blob labels).  stateDir holds only runtime state (FUSE mountpoints, overlay upper/work dirs) and is not preserved across restarts.
+// All persistent state lives in the content store (blob labels).  stateDir holds FUSE mountpoints and overlay upper/work dirs, which are only good until the next reboot; what this process knows about them is lost when it restarts.
 // Snapshot kinds and parent chains are tracked in-memory; View/Active snapshots do not survive process restarts.
 type Snapshotter struct {
 	root string
@@ -68,14 +69,49 @@ type activeMount struct {
 	lowerUppers []string // upper dirs of the committed snapshots beneath this one, bottom first
 }
 
-// NewSnapshotter creates a Snapshotter rooted at stateDir using cs for layer blob access.  stateDir will be created if it does not exist.
+// NewSnapshotter creates a Snapshotter rooted at stateDir using cs for layer blob access.  stateDir will be created if it does not exist, and emptied if it is from before a reboot.
 func NewSnapshotter(ctx context.Context, stateDir string, cs content.Store) (*Snapshotter, error) {
-	for _, sub := range []string{".", "mounts", "upper", "work"} {
+	bootID, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return nil, fmt.Errorf("reading the boot ID: %w", err)
+	}
+	if err := emptyAfterReboot(stateDir, bootID); err != nil {
+		return nil, fmt.Errorf("emptying state dir %q after a reboot: %w", stateDir, err)
+	}
+	for _, sub := range []string{"mounts", "upper", "work"} {
 		if err := os.MkdirAll(filepath.Join(stateDir, sub), 0o700); err != nil {
 			return nil, fmt.Errorf("creating state dir %q: %w", filepath.Join(stateDir, sub), err)
 		}
 	}
 	return &Snapshotter{root: stateDir, cs: cs, mounts: map[string]*activeMount{}}, nil
+}
+
+// emptyAfterReboot removes what an earlier boot left in stateDir, which nothing can be using, and which would otherwise pile up: the upper dirs hold whatever containers write, so stateDir is on disk rather than on a tmpfs which would have forgotten them by itself.
+// Across a mere restart of this process everything stays, since running containers still have their upper dirs mounted.
+func emptyAfterReboot(stateDir string, bootID []byte) error {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return err
+	}
+	marker := filepath.Join(stateDir, "boot-id")
+	last, err := os.ReadFile(marker)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		// not a state dir which this has used before, so nothing in it is known to be ours
+
+	case err != nil:
+		return err
+
+	case bytes.Equal(last, bootID):
+		return nil
+
+	default:
+		for _, sub := range []string{"mounts", "upper", "work"} {
+			if err := os.RemoveAll(filepath.Join(stateDir, sub)); err != nil {
+				return err
+			}
+		}
+	}
+	return os.WriteFile(marker, bootID, 0o600)
 }
 
 // keyPath converts a snapshot key to a path-safe directory basename.

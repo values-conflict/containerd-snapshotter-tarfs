@@ -21,7 +21,7 @@ $ containerd-snapshotter-tarfs [flags]
 Flags:
 
 - `--socket` -- unix socket path for the snapshotter gRPC server (default: `/run/containerd-snapshotter-tarfs/snapshotter.sock`)
-- `--state-dir` -- runtime-only state directory for FUSE mount points and overlay upper/work dirs; not preserved across restarts (default: `/run/containerd-snapshotter-tarfs`)
+- `--state-dir` -- directory for FUSE mount points and overlay upper/work dirs; the upper dirs hold whatever containers write, so it is best on disk, and it is emptied after a reboot (default: `/var/lib/containerd-snapshotter-tarfs`)
 - `--containerd-socket` -- containerd gRPC socket, for content store access (default: `/run/containerd/containerd.sock`)
 
 ## Configuring containerd

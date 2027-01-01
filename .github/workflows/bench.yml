@@ -165,7 +165,8 @@ jobs:
 
       - name: switch to overlay
         run: |
-          sudo pkill containerd-snapshotter-tarfs || :
+          # (--full because process names are cut off at 15 characters, and anchored so that the sudo running this does not match its own argument)
+          sudo pkill --full '/containerd-snapshotter-tarfs$'
           sudo rm /etc/containerd/conf.d/tarfs.toml
           jq --tab 'del(."storage-driver")' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new
           sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json

@@ -29,7 +29,7 @@ The standard containerd snapshotters (overlay, native) extract each layer's tar 
 3. Open each blob: gzip via `gsip.NewReader` (or zero-decompression `gsip.Decode` from a persisted checkpoint index), zstd via `klauspost/compress/zstd`, uncompressed tarballs directly
 4. Feed each `io.ReaderAt` into `tarfs.New` to get a seek-capable `fs.FS` over the tar entries
 5. Stack the per-layer `fs.FS` instances into a `LayeredFS` that implements whiteout semantics
-6. Mount the `LayeredFS` as a FUSE filesystem, one per stack of image layers and shared by every snapshot on top of it (`mounts.go`), via `cpuguy83/go2fuse` (which adapts `io/fs.FS` to hanwen/go-fuse), with go-fuse's `DirectMount` so it calls `mount(2)` itself and only falls back to the setuid `fusermount` helper if that fails
+6. Mount the `LayeredFS` as a FUSE filesystem, one per stack of image layers and shared by every snapshot on top of it (`mounts.go`), via `internal/go2fuse` (which adapts `io/fs.FS` to hanwen/go-fuse), with go-fuse's `DirectMount` so it calls `mount(2)` itself and only falls back to the setuid `fusermount` helper if that fails
 7. Return the FUSE mount point as a bind mount (View) or as the lowerdir of an overlayfs mount (Active/writable), with the upper dirs of any committed snapshots stacked above it as further lowerdirs
 
 **Snapshot kinds:**
@@ -51,7 +51,7 @@ The standard containerd snapshotters (overlay, native) extract each layer's tar 
 ## Key dependencies
 
 - `github.com/containerd/containerd/v2` -- snapshots storage, content store, GRPC proxy server
-- `github.com/cpuguy83/go2fuse` -- bridges `io/fs.FS` to `hanwen/go-fuse` FUSE nodes
+- `internal/go2fuse` -- our copy of `github.com/cpuguy83/go2fuse`, which bridges `io/fs.FS` to `hanwen/go-fuse` FUSE nodes
 - `github.com/jonjohnsonjr/targz` (`tarfs` + `gsip` sub-packages) -- tar-as-FS with random-access gzip
 - `github.com/hanwen/go-fuse/v2` -- low-level Linux FUSE implementation
 
@@ -63,7 +63,6 @@ If you already have local checkouts, **symlinks are preferred** -- you get a ful
 
 ```console
 $ mkdir -p .tmp
-$ ln -s /path/to/go2fuse .tmp/go2fuse
 $ ln -s /path/to/targz .tmp/targz
 $ ln -s /path/to/dagdotdev .tmp/dagdotdev
 $ ln -s /path/to/containerd .tmp/containerd
@@ -73,14 +72,12 @@ Otherwise, clone with `--depth=1`:
 
 ```console
 $ mkdir -p .tmp
-$ git clone --depth=1 https://github.com/cpuguy83/go2fuse .tmp/go2fuse
 $ git clone --depth=1 https://github.com/jonjohnsonjr/targz .tmp/targz
 $ git clone --depth=1 https://github.com/jonjohnsonjr/dagdotdev .tmp/dagdotdev
 $ git clone --depth=1 https://github.com/containerd/containerd .tmp/containerd
 ```
 
 **What each clone provides:**
-- `.tmp/go2fuse` -- the `go2fuse` adapter source; useful for understanding how `io/fs.FS` maps to FUSE inodes and for adapting our `LayeredFS` to fit its `readLinkFS` interface expectations
 - `.tmp/targz` -- `tarfs` and `gsip` source; the `tarfs.FS` type and `gsip.Reader` are the innermost layer of our stack
 - `.tmp/dagdotdev` -- `pkg/soci` contains a `MultiFS` and whiteout-aware `ReadDir`; used as inspiration for the `LayeredFS` whiteout logic in `layers.go`
 - `.tmp/containerd` -- containerd source; interface and type definitions for the snapshotter/content-store APIs; run `make` inside this directory to produce the `bin/containerd` and `bin/ctr` binaries used in *How to run* below

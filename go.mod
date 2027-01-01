@@ -6,7 +6,6 @@ require (
 	github.com/containerd/containerd/api v1.11.1
 	github.com/containerd/containerd/v2 v2.3.6
 	github.com/containerd/errdefs v1.0.0
-	github.com/cpuguy83/go2fuse v0.0.0-20260702193639-dd8684cea22d
 	github.com/hanwen/go-fuse/v2 v2.10.1
 	github.com/jonjohnsonjr/targz v0.0.0-20260728231133-68d42126ccd1
 	github.com/klauspost/compress v1.20.2

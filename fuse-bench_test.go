@@ -4,7 +4,8 @@ import (
 	"fmt"
 	"testing"
 
-	go2fuse "github.com/cpuguy83/go2fuse"
+	"github.com/values-conflict/containerd-snapshotter-tarfs/internal/go2fuse"
+
 	gofusefs "github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 )

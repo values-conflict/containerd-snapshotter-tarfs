@@ -12,9 +12,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/values-conflict/containerd-snapshotter-tarfs/internal/go2fuse"
+
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 
-	go2fuse "github.com/cpuguy83/go2fuse"
 	gofusefs "github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 )

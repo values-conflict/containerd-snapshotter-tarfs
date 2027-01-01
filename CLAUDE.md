@@ -43,9 +43,9 @@ The standard containerd snapshotters (overlay, native) extract each layer's tar 
 **Layer→blob mapping** (`buildLayerStack`): walks content-store blobs labeled `containerd.io/gc.ref.content.config` (image manifests), parses each manifest's config `rootfs.diff_ids`, recomputes the OCI chain formula (`chainID[i] = sha256(chainID[i-1] + " " + diffID[i])`) to find which layer index matches topChainID, and collects all layer blobs from base up to that index.  Found blobs are labeled `tianon.xyz/values-conflict/tarfs/chain-id = chainID` for fast future lookup.  Three-pass fallback: labeled manifests → all blobs → chainID formula (for docker commit/build layers whose manifests aren't labeled).
 
 **FUSE mount lifecycle:**
-- Mounts live at `<state-root>/mounts/<sha256(key)>/`
-- Active mounts tracked in-process; View/Active snapshots do NOT survive process restarts (FUSE mounts are gone, FUSE directories are stale)
-- `Remove` unmounts and removes the mount directory
+- One mount per namespace and stack of image layers, at `<state-root>/mounts/<hash>-<random>/`
+- Mounts and their users are tracked in-process; View/Active snapshots do NOT survive process restarts (FUSE mounts are gone, FUSE directories are stale)
+- `Commit` and `Remove` give up a snapshot's use of its mount, which is unmounted once it has had no users for `idleMountTimeout`, and `Close` unmounts them all
 - A snapshot that cannot be served is never created: if `buildLayerStack` or the FUSE mount fails, the error is returned from `Prepare`/`View`/`Mounts` rather than handing back mounts over an empty directory.  An empty rootfs otherwise surfaces much later and far from the cause, as the runtime's `executable file not found in $PATH` for the image's entrypoint.
 
 ## Key dependencies

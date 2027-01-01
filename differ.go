@@ -15,6 +15,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/jonjohnsonjr/targz/gsip"
+	"github.com/jonjohnsonjr/targz/tarfs"
 	"github.com/klauspost/compress/zstd"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -31,7 +32,7 @@ func NewTarfsDiffer(cs content.Store) *TarfsDiffer {
 	return &TarfsDiffer{cs: cs}
 }
 
-// Apply streams and decompresses the blob described by req, hashing the uncompressed bytes to produce the diffID without writing any files to disk.  For gzip blobs it also builds and persists the gsip checkpoint index so subsequent openBlobAsFS calls can skip the scan.  Non-empty mounts indicate a non-tarfs snapshotter (overlayfs, native, etc.); in that case Apply returns codes.Unimplemented so the diff service falls through to the walking differ, which handles the extraction correctly.  The tarfs snapshotter always returns nil mounts for extraction-keyed snapshots, so zero-mount calls are always tarfs extractions.
+// Apply streams and decompresses the blob described by req, hashing the uncompressed bytes to produce the diffID without writing any files to disk.  On the same pass it builds and persists the tarfs entry index of the layer, and for gzip blobs the gsip checkpoint index, so that openBlobAsFS has nothing left to scan.  Non-empty mounts indicate a non-tarfs snapshotter (overlayfs, native, etc.); in that case Apply returns codes.Unimplemented so the diff service falls through to the walking differ, which handles the extraction correctly.  The tarfs snapshotter always returns nil mounts for extraction-keyed snapshots, so zero-mount calls are always tarfs extractions.
 func (d *TarfsDiffer) Apply(ctx context.Context, req *diffapi.ApplyRequest) (*diffapi.ApplyResponse, error) {
 	// non-empty mounts = non-tarfs snapshotter; signal the diff service to fall through to walking
 	if len(req.Mounts) > 0 {
@@ -80,36 +81,45 @@ func (d *TarfsDiffer) Apply(ctx context.Context, req *diffapi.ApplyRequest) (*di
 		return nil, fmt.Errorf("reading header of %s: %w", blobDigest, err)
 	}
 
+	var (
+		r  io.Reader    // the uncompressed tar
+		gz *gsip.Reader // what r reads from, for a gzip blob
+	)
 	switch {
 	case header[0] == 0x1f && header[1] == 0x8b:
-		// gzip-compressed blob: one pass to hash the diffID and build the gsip checkpoint index simultaneously
-		zr, gsipErr := gsip.NewReader(ra, size)
-		if gsipErr != nil {
-			return nil, fmt.Errorf("creating gsip reader for %s: %w", blobDigest, gsipErr)
+		// gzip-compressed blob: the one pass also builds the gsip checkpoint index
+		gz, err = gsip.NewReader(ra, size)
+		if err != nil {
+			return nil, fmt.Errorf("creating gsip reader for %s: %w", blobDigest, err)
 		}
-		digester := digest.Canonical.Digester()
-		buf := make([]byte, 64<<10)
-		var offset int64
-		for {
-			n, readErr := zr.ReadAt(buf, offset)
-			if n > 0 {
-				digester.Hash().Write(buf[:n])
-				offset += int64(n)
-			}
-			if readErr == io.EOF {
-				break
-			}
-			if readErr != nil {
-				return nil, fmt.Errorf("reading blob %s: %w", blobDigest, readErr)
-			}
+		r = io.NewSectionReader(gz, 0, 1<<63-1) // uncompressed size unknown
+	case header[0] == 0x28 && header[1] == 0xB5 && header[2] == 0x2F && header[3] == 0xFD:
+		// zstd-compressed blob
+		zr, zstdErr := zstd.NewReader(io.NewSectionReader(ra, 0, size))
+		if zstdErr != nil {
+			return nil, fmt.Errorf("creating zstd reader for %s: %w", blobDigest, zstdErr)
 		}
-		zr.Wait()
-		diffID := digester.Digest()
-		uncompressedSize := offset
+		defer zr.Close()
+		r = zr
+	default:
+		// uncompressed tar
+		r = io.NewSectionReader(ra, 0, size)
+	}
 
-		// save the gsip checkpoint index; failure is non-fatal
+	diffID, uncompressedSize, tarfsIndex, err := readLayer(blobDigest, r)
+	if err != nil {
+		return nil, fmt.Errorf("reading blob %s: %w", blobDigest, err)
+	}
+
+	// save the indices; failure is non-fatal
+	if tarfsIndex != nil {
+		ingestTarfsIndex(pctx, d.cs, blobDigest, tarfsIndex)
+	}
+	if gz != nil {
+		gz.Wait()
+
 		var indexBuf bytes.Buffer
-		if encErr := zr.Encode(&indexBuf); encErr == nil {
+		if encErr := gz.Encode(&indexBuf); encErr == nil {
 			ingestGsipIndex(pctx, d.cs, blobDigest, &indexBuf)
 		} else {
 			log.Printf("tarfs: gsip encode for %s: %v (skipping index save)", blobDigest, encErr)
@@ -126,45 +136,57 @@ func (d *TarfsDiffer) Apply(ctx context.Context, req *diffapi.ApplyRequest) (*di
 		}, "labels.containerd.io/uncompressed", "labels."+labelUncompressedSize); updateErr != nil {
 			log.Printf("tarfs: labeling %s: %v (continuing)", blobDigest, updateErr)
 		}
-
-		return &diffapi.ApplyResponse{
-			Applied: &containerdtypes.Descriptor{
-				MediaType: ocispec.MediaTypeImageLayer,
-				Digest:    diffID.String(),
-				Size:      uncompressedSize,
-			},
-		}, nil
-
-	default:
-		// zstd or uncompressed tar: fall through to the generic io.Reader hash path
-	}
-
-	var r io.Reader
-	switch {
-	case header[0] == 0x28 && header[1] == 0xB5 && header[2] == 0x2F && header[3] == 0xFD:
-		// zstd-compressed blob
-		zr, zstdErr := zstd.NewReader(io.NewSectionReader(ra, 0, size))
-		if zstdErr != nil {
-			return nil, fmt.Errorf("creating zstd reader for %s: %w", blobDigest, zstdErr)
-		}
-		defer zr.Close()
-		r = zr
-	default:
-		// uncompressed tar -- hash directly
-		r = io.NewSectionReader(ra, 0, size)
-	}
-
-	digester := digest.Canonical.Digester()
-	n, err := io.Copy(digester.Hash(), r)
-	if err != nil {
-		return nil, fmt.Errorf("hashing blob %s: %w", blobDigest, err)
 	}
 
 	return &diffapi.ApplyResponse{
 		Applied: &containerdtypes.Descriptor{
 			MediaType: ocispec.MediaTypeImageLayer,
-			Digest:    digester.Digest().String(),
-			Size:      n,
+			Digest:    diffID.String(),
+			Size:      uncompressedSize,
 		},
 	}, nil
+}
+
+// readLayer reads the whole of the uncompressed layer tar of blobDigest from r, and returns its diffID, its size, and its encoded tarfs entry index.  The index is nil, and why is logged, if it could not be made.
+func readLayer(blobDigest digest.Digest, r io.Reader) (digest.Digest, int64, *bytes.Buffer, error) {
+	digester := digest.Canonical.Digester()
+	hashed := io.TeeReader(r, digester.Hash())
+
+	tarRA := &sequentialReaderAt{r: hashed}
+	fsys, tarErr := tarfs.New(tarRA, 1<<63-1)
+
+	// what follows the end of the tar (or whatever tarfs gave up on) is part of the diffID too
+	rest, err := io.Copy(io.Discard, hashed)
+	if err != nil {
+		return "", 0, nil, err
+	}
+
+	index := &bytes.Buffer{}
+	if tarErr == nil {
+		tarErr = fsys.Encode(index)
+	}
+	if tarErr != nil {
+		log.Printf("tarfs: tarfs index for %s: %v (skipping index save)", blobDigest, tarErr)
+		index = nil
+	}
+
+	return digester.Digest(), tarRA.off + rest, index, nil
+}
+
+// sequentialReaderAt reads r through [io.ReaderAt], for a caller which never goes back or skips ahead.
+type sequentialReaderAt struct {
+	r   io.Reader
+	off int64
+}
+
+func (s *sequentialReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off != s.off {
+		return 0, fmt.Errorf("read at offset %d of a stream which is at %d", off, s.off)
+	}
+	n, err := io.ReadFull(s.r, p)
+	s.off += int64(n)
+	if err == io.ErrUnexpectedEOF {
+		err = io.EOF
+	}
+	return n, err
 }

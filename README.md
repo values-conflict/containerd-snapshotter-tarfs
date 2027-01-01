@@ -120,7 +120,7 @@ All processes that need to share FUSE mounts (`containerd`, `containerd-snapshot
 
 The tardiffs proxy differ currently decompresses each layer blob in full (streaming, no disk writes) to compute the diffID.  This is necessary because containerd's unpack pipeline knows the expected diffID -- it's in the image config, already verified through the manifest chain -- but never passes it to the differ's `Apply` call.  If it did, tardiffs could return it directly and skip decompression entirely.
 
-The change is small: add an `ExpectedLayerDiffID digest.Digest` field to `diff.ApplyConfig` in `core/diff/diff.go`, thread `diffIDs[i]` from the unpacker (which has it in scope at the `a.Apply()` call site in `core/unpack/unpacker.go`) into the `ApplyOpts`, and encode it in `diff.v1.ApplyRequest` (via the existing `payloads` map or a new first-class field).  With that in place, tardiffs can short-circuit to verifying the blob exists and returning the provided diffID -- zero decompression on any pull.
+The change is small: add an `ExpectedLayerDiffID digest.Digest` field to `diff.ApplyConfig` in `core/diff/diff.go`, thread `diffIDs[i]` from the unpacker (which has it in scope at the `a.Apply()` call site in `core/unpack/unpacker.go`) into the `ApplyOpts`, and encode it in `diff.v1.ApplyRequest` (via the existing `payloads` map or a new first-class field).  With that in place, tardiffs can short-circuit to verifying the blob exists and returning the provided diffID -- zero decompression on any pull.  The same pass also builds the layer's indices, though, so skipping it would move that work to the first mount.
 
 ### Use a single name for both proxy plugins
 

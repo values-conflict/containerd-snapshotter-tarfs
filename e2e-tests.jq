@@ -55,6 +55,7 @@ def shell:
 			"_time() { local start end; start=$(date +%s%N); ( \"$@\" ) >&3; end=$(date +%s%N); echo \"$(( (end - start) / 1000000 ))\"; }",
 			"export ms=0 # will now stay exported for future jq runs, even after modification",
 			@sh "json=\(.[].value = { msPull: 0, msFirstRun: 0, msTest: {} } | from_entries + { du: { total: 0 } } | tojson)",
+			"docker run --rm hello-world > /dev/null # warm up dockerd, containerd, and runc, so that the first image measured does not pay for it",
 			empty
 		]
 		| join("\n")

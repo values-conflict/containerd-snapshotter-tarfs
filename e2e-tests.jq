@@ -18,7 +18,8 @@ def tests:
 
 				"find / -xdev -type f | wc -l",
 
-				[ "wc", "-c", $binary ],
+				# counting lines has to read every byte, where GNU wc answers "-c" from the file's size
+				[ "wc", "-l", $binary ],
 
 				empty
 			) as $cmd ({};

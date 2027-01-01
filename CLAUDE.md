@@ -51,7 +51,7 @@ The standard containerd snapshotters (overlay, native) extract each layer's tar 
 ## Key dependencies
 
 - `github.com/containerd/containerd/v2` -- snapshots storage, content store, GRPC proxy server
-- `internal/go2fuse` -- our copy of `github.com/cpuguy83/go2fuse`, which bridges `io/fs.FS` to `hanwen/go-fuse` FUSE nodes
+- `internal/go2fuse` -- our copy of `github.com/cpuguy83/go2fuse`, which bridges `io/fs.FS` to `hanwen/go-fuse` FUSE nodes, changed so that the kernel caches directory listings
 - `github.com/jonjohnsonjr/targz` (`tarfs` + `gsip` sub-packages) -- tar-as-FS with random-access gzip
 - `github.com/hanwen/go-fuse/v2` -- low-level Linux FUSE implementation
 

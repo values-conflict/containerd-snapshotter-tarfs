@@ -1,5 +1,7 @@
 // Package go2fuse provides an adapter from Go's io/fs.FS to a FUSE filesystem
 // using the hanwen/go-fuse library. The resulting FUSE filesystem is read-only.
+//
+// This is a copy of github.com/cpuguy83/go2fuse at v0.0.0-20260702193639-dd8684cea22d (see LICENSE), changed so that the kernel caches directory listings, which requires the io/fs.FS never to change.
 package go2fuse
 
 import (
@@ -69,7 +71,7 @@ type dirNode struct {
 var _ fs.InodeEmbedder = (*dirNode)(nil)
 var _ fs.NodeLookuper = (*dirNode)(nil)
 var _ fs.NodeGetattrer = (*dirNode)(nil)
-var _ fs.NodeReaddirer = (*dirNode)(nil)
+var _ fs.NodeOpendirHandler = (*dirNode)(nil)
 
 func (d *dirNode) childPath(name string) string {
 	if d.path == "." {
@@ -101,21 +103,58 @@ func (d *dirNode) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrO
 	return 0
 }
 
-func (d *dirNode) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
-	entries, err := iofs.ReadDir(d.fsys, d.path)
-	if err != nil {
-		return nil, toErrno(err)
-	}
+// OpendirHandle opens a directory, telling the kernel to keep its listing: once one has been read in full, later reads of it do not come back here.
+func (d *dirNode) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	return &dirHandle{dir: d}, fuse.FOPEN_CACHE_DIR | fuse.FOPEN_KEEP_CACHE, 0
+}
 
-	fuseEntries := make([]fuse.DirEntry, 0, len(entries))
-	for _, e := range entries {
-		fuseEntries = append(fuseEntries, fuse.DirEntry{
+// dirHandle is an open directory.  go-fuse reads a directory through whatever handle opening it returned, and lists nothing if that cannot be read.
+type dirHandle struct {
+	dir     *dirNode
+	entries []fuse.DirEntry // nil until first wanted, which is never if the kernel already has them
+	next    int
+}
+
+var _ fs.FileReaddirenter = (*dirHandle)(nil)
+var _ fs.FileSeekdirer = (*dirHandle)(nil)
+
+func (h *dirHandle) load() syscall.Errno {
+	if h.entries != nil {
+		return 0
+	}
+	entries, err := iofs.ReadDir(h.dir.fsys, h.dir.path)
+	if err != nil {
+		return toErrno(err)
+	}
+	h.entries = make([]fuse.DirEntry, 0, len(entries))
+	for i, e := range entries {
+		h.entries = append(h.entries, fuse.DirEntry{
 			Name: e.Name(),
 			Mode: goModeToFuseType(e.Type()),
+			Off:  uint64(i + 1), // where to carry on from after this entry
 		})
 	}
+	return 0
+}
 
-	return fs.NewListDirStream(fuseEntries), 0
+func (h *dirHandle) Readdirent(ctx context.Context) (*fuse.DirEntry, syscall.Errno) {
+	if errno := h.load(); errno != 0 {
+		return nil, errno
+	}
+	if h.next >= len(h.entries) {
+		return nil, 0
+	}
+	entry := h.entries[h.next]
+	h.next++
+	return &entry, 0
+}
+
+func (h *dirHandle) Seekdir(ctx context.Context, off uint64) syscall.Errno {
+	if errno := h.load(); errno != 0 {
+		return errno
+	}
+	h.next = int(min(off, uint64(len(h.entries))))
+	return 0
 }
 
 func (d *dirNode) newChild(childPath string, info iofs.FileInfo) (fs.InodeEmbedder, fs.StableAttr) {

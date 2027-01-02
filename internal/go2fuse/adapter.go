@@ -1,19 +1,23 @@
 // Package go2fuse provides an adapter from Go's io/fs.FS to a FUSE filesystem
 // using the hanwen/go-fuse library. The resulting FUSE filesystem is read-only.
 //
-// This is a copy of github.com/cpuguy83/go2fuse at v0.0.0-20260702193639-dd8684cea22d (see LICENSE), changed so that the kernel caches directory listings, which requires the io/fs.FS never to change.
+// This is a copy of github.com/cpuguy83/go2fuse at v0.0.0-20260702193639-dd8684cea22d (see LICENSE), changed so that the kernel caches directory listings, which requires the io/fs.FS never to change, and so that files are served with ownership, device numbers and hardlinks where their FileInfo tells of them, and with extended attributes through [XattrFS].
 package go2fuse
 
 import (
+	"archive/tar"
 	"context"
 	"io"
 	iofs "io/fs"
+	"maps"
 	"path"
+	"slices"
 	"sync"
 	"syscall"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"golang.org/x/sys/unix"
 )
 
 // readLinkFS matches io/fs.ReadLinkFS (added in Go 1.25).
@@ -40,6 +44,21 @@ func readLink(fsys iofs.FS, name string) (string, error) {
 		return "", &iofs.PathError{Op: "readlink", Path: name, Err: iofs.ErrInvalid}
 	}
 	return rlfs.ReadLink(name)
+}
+
+// XattrFS is an [iofs.FS] whose files may have extended attributes.
+type XattrFS interface {
+	iofs.FS
+	// HasXattrs reports whether any file has one.  If none does, the kernel is told not to ask, which spares a round trip in much of what it does.
+	HasXattrs() bool
+	// Xattrs returns those of name, not following it if it is a symlink.
+	Xattrs(name string) (map[string]string, error)
+}
+
+// linkedFileInfo is a FileInfo which knows of hardlinks: all which give the same non-zero number describe one file, with that many names.
+type linkedFileInfo interface {
+	iofs.FileInfo
+	Link() (ino uint64, nlink uint32)
 }
 
 // New creates a FUSE root node that presents the given io/fs.FS as a read-only
@@ -72,6 +91,8 @@ var _ fs.InodeEmbedder = (*dirNode)(nil)
 var _ fs.NodeLookuper = (*dirNode)(nil)
 var _ fs.NodeGetattrer = (*dirNode)(nil)
 var _ fs.NodeOpendirHandler = (*dirNode)(nil)
+var _ fs.NodeGetxattrer = (*dirNode)(nil)
+var _ fs.NodeListxattrer = (*dirNode)(nil)
 
 func (d *dirNode) childPath(name string) string {
 	if d.path == "." {
@@ -158,24 +179,39 @@ func (h *dirHandle) Seekdir(ctx context.Context, off uint64) syscall.Errno {
 }
 
 func (d *dirNode) newChild(childPath string, info iofs.FileInfo) (fs.InodeEmbedder, fs.StableAttr) {
-	if info.Mode()&iofs.ModeSymlink != 0 {
+	// (go-fuse takes the type of a file from here, not from its attributes)
+	stable := fs.StableAttr{Mode: goModeToFuseType(info.Mode())}
+	if linked, ok := info.(linkedFileInfo); ok {
+		// zero leaves go-fuse to give the file a number of its own; otherwise names with the same one are the same file
+		stable.Ino, _ = linked.Link()
+	}
+
+	switch {
+	case info.Mode()&iofs.ModeSymlink != 0:
 		return &symlinkNode{
 			fsys: d.fsys,
 			path: childPath,
-		}, fs.StableAttr{Mode: syscall.S_IFLNK}
-	}
+		}, stable
 
-	if info.IsDir() {
+	case info.IsDir():
 		return &dirNode{
 			fsys: d.fsys,
 			path: childPath,
-		}, fs.StableAttr{Mode: syscall.S_IFDIR}
+		}, stable
 	}
 
 	return &fileNode{
 		fsys: d.fsys,
 		path: childPath,
-	}, fs.StableAttr{Mode: syscall.S_IFREG}
+	}, stable
+}
+
+func (d *dirNode) Getxattr(ctx context.Context, attr string, dest []byte) (uint32, syscall.Errno) {
+	return getxattr(d.fsys, d.path, attr, dest)
+}
+
+func (d *dirNode) Listxattr(ctx context.Context, dest []byte) (uint32, syscall.Errno) {
+	return listxattr(d.fsys, d.path, dest)
 }
 
 // fileNode represents a regular file in the adapted filesystem.
@@ -190,6 +226,16 @@ var _ fs.InodeEmbedder = (*fileNode)(nil)
 var _ fs.NodeGetattrer = (*fileNode)(nil)
 var _ fs.NodeOpener = (*fileNode)(nil)
 var _ fs.NodeReader = (*fileNode)(nil)
+var _ fs.NodeGetxattrer = (*fileNode)(nil)
+var _ fs.NodeListxattrer = (*fileNode)(nil)
+
+func (f *fileNode) Getxattr(ctx context.Context, attr string, dest []byte) (uint32, syscall.Errno) {
+	return getxattr(f.fsys, f.path, attr, dest)
+}
+
+func (f *fileNode) Listxattr(ctx context.Context, dest []byte) (uint32, syscall.Errno) {
+	return listxattr(f.fsys, f.path, dest)
+}
 
 func (f *fileNode) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	info, err := iofs.Stat(f.fsys, f.path)
@@ -241,6 +287,16 @@ type symlinkNode struct {
 var _ fs.InodeEmbedder = (*symlinkNode)(nil)
 var _ fs.NodeGetattrer = (*symlinkNode)(nil)
 var _ fs.NodeReadlinker = (*symlinkNode)(nil)
+var _ fs.NodeGetxattrer = (*symlinkNode)(nil)
+var _ fs.NodeListxattrer = (*symlinkNode)(nil)
+
+func (s *symlinkNode) Getxattr(ctx context.Context, attr string, dest []byte) (uint32, syscall.Errno) {
+	return getxattr(s.fsys, s.path, attr, dest)
+}
+
+func (s *symlinkNode) Listxattr(ctx context.Context, dest []byte) (uint32, syscall.Errno) {
+	return listxattr(s.fsys, s.path, dest)
+}
 
 func (s *symlinkNode) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	info, err := lstat(s.fsys, s.path)
@@ -333,6 +389,19 @@ func fillAttrFromFileInfo(attr *fuse.Attr, info iofs.FileInfo) {
 		attr.Nlink = 2 // . and parent
 	} else {
 		attr.Nlink = 1
+		if linked, ok := info.(linkedFileInfo); ok {
+			if ino, nlink := linked.Link(); ino != 0 {
+				attr.Nlink = nlink
+			}
+		}
+	}
+
+	// ownership and device numbers are not things which a FileInfo says, but a tar header does
+	if header, ok := info.Sys().(*tar.Header); ok {
+		attr.Uid, attr.Gid = uint32(header.Uid), uint32(header.Gid)
+		if header.Typeflag == tar.TypeChar || header.Typeflag == tar.TypeBlock {
+			attr.Rdev = uint32(unix.Mkdev(uint32(header.Devmajor), uint32(header.Devminor)))
+		}
 	}
 
 	mtime := info.ModTime()
@@ -350,24 +419,17 @@ func fillAttrFromFileInfo(attr *fuse.Attr, info iofs.FileInfo) {
 
 // goModeToFuseMode converts Go's fs.FileMode to a POSIX mode (type + permission bits).
 func goModeToFuseMode(m iofs.FileMode) uint32 {
-	perm := uint32(m.Perm())
-	switch {
-	case m.IsDir():
-		return syscall.S_IFDIR | perm
-	case m&iofs.ModeSymlink != 0:
-		return syscall.S_IFLNK | perm
-	case m&iofs.ModeNamedPipe != 0:
-		return syscall.S_IFIFO | perm
-	case m&iofs.ModeSocket != 0:
-		return syscall.S_IFSOCK | perm
-	case m&iofs.ModeDevice != 0:
-		if m&iofs.ModeCharDevice != 0 {
-			return syscall.S_IFCHR | perm
-		}
-		return syscall.S_IFBLK | perm
-	default:
-		return syscall.S_IFREG | perm
+	mode := goModeToFuseType(m) | uint32(m.Perm())
+	if m&iofs.ModeSetuid != 0 {
+		mode |= syscall.S_ISUID
 	}
+	if m&iofs.ModeSetgid != 0 {
+		mode |= syscall.S_ISGID
+	}
+	if m&iofs.ModeSticky != 0 {
+		mode |= syscall.S_ISVTX
+	}
+	return mode
 }
 
 // goModeToFuseType converts Go's fs.FileMode to the FUSE file type bits only
@@ -378,9 +440,62 @@ func goModeToFuseType(m iofs.FileMode) uint32 {
 		return syscall.S_IFDIR
 	case m&iofs.ModeSymlink != 0:
 		return syscall.S_IFLNK
+	case m&iofs.ModeNamedPipe != 0:
+		return syscall.S_IFIFO
+	case m&iofs.ModeSocket != 0:
+		return syscall.S_IFSOCK
+	case m&iofs.ModeCharDevice != 0:
+		return syscall.S_IFCHR
+	case m&iofs.ModeDevice != 0:
+		return syscall.S_IFBLK
 	default:
 		return syscall.S_IFREG
 	}
+}
+
+// xattrsOf returns the extended attributes of name, or ENOSYS if there are none anywhere in fsys, which the kernel remembers and stops asking.
+func xattrsOf(fsys iofs.FS, name string) (map[string]string, syscall.Errno) {
+	xfs, ok := fsys.(XattrFS)
+	if !ok || !xfs.HasXattrs() {
+		return nil, syscall.ENOSYS
+	}
+	xattrs, err := xfs.Xattrs(name)
+	if err != nil {
+		return nil, toErrno(err)
+	}
+	return xattrs, 0
+}
+
+// reply copies value into dest, or returns ERANGE with the size needed to hold it.
+func reply(dest, value []byte) (uint32, syscall.Errno) {
+	if len(dest) < len(value) {
+		return uint32(len(value)), syscall.ERANGE
+	}
+	return uint32(copy(dest, value)), 0
+}
+
+func getxattr(fsys iofs.FS, name, attr string, dest []byte) (uint32, syscall.Errno) {
+	xattrs, errno := xattrsOf(fsys, name)
+	if errno != 0 {
+		return 0, errno
+	}
+	value, ok := xattrs[attr]
+	if !ok {
+		return 0, syscall.ENODATA
+	}
+	return reply(dest, []byte(value))
+}
+
+func listxattr(fsys iofs.FS, name string, dest []byte) (uint32, syscall.Errno) {
+	xattrs, errno := xattrsOf(fsys, name)
+	if errno != 0 {
+		return 0, errno
+	}
+	var names []byte
+	for _, attr := range slices.Sorted(maps.Keys(xattrs)) {
+		names = append(append(names, attr...), 0)
+	}
+	return reply(dest, names)
 }
 
 // toErrno converts a Go error to a syscall.Errno.

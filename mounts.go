@@ -51,7 +51,11 @@ func mountFUSE(mountpoint string, fsys fs.FS) (unmounter, error) {
 	server, err := go2fuse.Mount(mountpoint, fsys, &gofusefs.Options{
 		EntryTimeout: &forever,
 		AttrTimeout:  &forever,
+		// serve a mode of 0 as it is, rather than as the 0644 which go-fuse would have in its place
+		NullPermissions: true,
 		MountOptions: fuse.MountOptions{
+			// have the kernel hold everyone to the modes and owners of the files, as it does with an unpacked image
+			Options: []string{"default_permissions"},
 			// try mount(2) directly and only fall back to fusermount if that fails (we normally run as root, and fusermount3 has been seen refusing mountpoints under our state dir on ubuntu-26.04 runners with "Permission denied")
 			DirectMount: true,
 			AllowOther:  true,

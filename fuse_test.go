@@ -1,11 +1,13 @@
 package main
 
 import (
+	"archive/tar"
 	"context"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -211,5 +213,79 @@ func TestPrepare_dirFailureReleasesMount(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestMountFUSE_metadata checks that what a tar says of a file is what is seen of it through the snapshotter's own kind of mount.
+func TestMountFUSE_metadata(t *testing.T) {
+	skipUnlessFUSEMounts(t)
+
+	owned := fileEntry("owned", "x")
+	owned.header.Mode, owned.header.Uid, owned.header.Gid = 0o640, 1000, 2000
+	su := fileEntry("su", "x")
+	su.header.Mode = 0o4755
+	tmp := dirEntry("tmp/")
+	tmp.header.Mode = 0o1777
+	shadow := fileEntry("shadow", "x")
+	shadow.header.Mode = 0
+	git := fileEntry("git", "the real contents")
+	git.header.Mode = 0o755
+	null := tarEntry{header: tar.Header{Typeflag: tar.TypeChar, Name: "null", Mode: 0o666, Devmajor: 1, Devminor: 3}}
+	fifo := tarEntry{header: tar.Header{Typeflag: tar.TypeFifo, Name: "fifo", Mode: 0o644}}
+	ping := fileEntry("ping", "x")
+	ping.header.Format = tar.FormatPAX
+	ping.header.PAXRecords = map[string]string{xattrPrefix + "user.test": "value"}
+
+	mnt := t.TempDir()
+	server, err := mountFUSE(mnt, mergeLayers(makeLayer(t, owned, su, tmp, shadow, git, hardlinkEntry("git-upload-pack", "git"), null, fifo, ping, symlinkEntry("link", "git"))))
+	if err != nil {
+		t.Fatalf("mountFUSE: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Unmount() })
+
+	stat := func(name string) syscall.Stat_t {
+		t.Helper()
+		var st syscall.Stat_t
+		if err := syscall.Lstat(filepath.Join(mnt, name), &st); err != nil {
+			t.Fatalf("Lstat %q: %v", name, err)
+		}
+		return st
+	}
+	for name, want := range map[string]uint32{
+		"owned":  syscall.S_IFREG | 0o640,
+		"su":     syscall.S_IFREG | syscall.S_ISUID | 0o755,
+		"tmp":    syscall.S_IFDIR | syscall.S_ISVTX | 0o777,
+		"shadow": syscall.S_IFREG,
+		"null":   syscall.S_IFCHR | 0o666,
+		"fifo":   syscall.S_IFIFO | 0o644,
+	} {
+		if got := stat(name).Mode; got != want {
+			t.Errorf("%s has mode %o, want %o", name, got, want)
+		}
+	}
+	if st := stat("owned"); st.Uid != 1000 || st.Gid != 2000 {
+		t.Errorf("owned is %d:%d, want 1000:2000", st.Uid, st.Gid)
+	}
+	if st := stat("null"); st.Rdev != 1<<8|3 {
+		t.Errorf("null is device %#x, want 1,3", st.Rdev)
+	}
+	if st := stat("link"); st.Size != int64(len("git")) {
+		t.Errorf("link has size %d", st.Size)
+	}
+
+	original, link := stat("git"), stat("git-upload-pack")
+	if original.Ino != link.Ino || link.Nlink != 2 {
+		t.Errorf("git and git-upload-pack are files %d and %d with %d names, want one file with 2", original.Ino, link.Ino, link.Nlink)
+	}
+	if data, err := os.ReadFile(filepath.Join(mnt, "git-upload-pack")); err != nil || string(data) != "the real contents" {
+		t.Errorf("git-upload-pack holds %q (%v)", data, err)
+	}
+
+	value := make([]byte, 64)
+	if n, err := syscall.Getxattr(filepath.Join(mnt, "ping"), "user.test", value); err != nil || string(value[:n]) != "value" {
+		t.Errorf("user.test of ping = %q (%v)", value[:max(n, 0)], err)
+	}
+	if n, err := syscall.Listxattr(filepath.Join(mnt, "ping"), value); err != nil || string(value[:n]) != "user.test\x00" {
+		t.Errorf("xattrs of ping = %q (%v)", value[:max(n, 0)], err)
 	}
 }

@@ -138,6 +138,8 @@ $ docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --volume /tmp/tarfs.tes
 
 **Layer cache** (`cache.go`): a layer opened from its saved indices is kept, by namespace and blob digest, for every later mount, because fetching and decoding them is most of the cost of a `Prepare`.  `gsip.Reader` never lets go of a decompressor it has started, so gzip layers are read through `gzipBlob`, which can replace its reader; every unmount does that to all cached layers.  Layers whose blobs are gone are dropped from the cache.
 
+**Reading gzip layers** (`gzipBlob`): `gsip` carries on decompressing only for a read which starts exactly where a decompressor stopped, and never lets go of one, so reads go by blocks of `blockSize`, kept in one size-limited cache for all layers, and each layer has at most `maxDecompressors`.  Without that every file costs a decompressor of its own, since tar headers lie between them.
+
 ## Content store access
 
 The proxy snapshotter must connect back to containerd's gRPC socket (not directly open the metadata BoltDB) to read content store labels like `containerd.io/uncompressed`.  Direct BoltDB access would block on containerd's exclusive flock.  The gRPC content proxy requires the containerd namespace in the outgoing gRPC context; `propagateNamespace(ctx)` converts the incoming namespace from the snapshot RPC into an outgoing header for content store calls.

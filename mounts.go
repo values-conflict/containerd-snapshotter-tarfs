@@ -61,7 +61,7 @@ func mountFUSE(mountpoint string, fsys fs.FS) (unmounter, error) {
 			AllowOther:  true,
 			FsName:      "tarfs",
 			Name:        "tarfs",
-			// one read at a time per open file, in order: gsip only carries on from a read that starts exactly where an idle decompressor stopped, so the overlapping reads of kernel readahead have it decompress the same data over and over from earlier checkpoints
+			// one read at a time per open file, in order, which suits decompressing a gzip stream
 			SyncRead: true,
 		},
 	})

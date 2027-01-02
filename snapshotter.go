@@ -54,6 +54,7 @@ type Snapshotter struct {
 	parentChains sync.Map                // newChainID → parentChainID (for docker commit/build layers whose manifest isn't labeled)
 	upperDirs    sync.Map                // committed snapshot name → []string, its upper dir and those of the committed snapshots beneath it, bottom first, so that Views of it and snapshots on top of it can serve the changes
 	layers       sync.Map                // layerKey → *cachedLayer
+	blocks       blockCache              // recently decompressed parts of gzip layers
 
 	imageMountsMu sync.Mutex
 	imageMounts   map[chainKey]*imageMount                               // the image layers mounted now, in use or idle
@@ -648,7 +649,7 @@ func (s *Snapshotter) openLayer(ctx context.Context, blobDigest digest.Digest) (
 		// gzip-compressed blob (application/vnd.oci.image.layer.v1.tar+gzip)
 		tarSize = 1<<63 - 1 // uncompressed size unknown
 		if index := s.loadContentBlob(pctx, info.Labels[labelGsipIndex]); index != nil {
-			gz, err = newGzipBlob(ra, size, io.NewSectionReader(index, 0, index.Size()))
+			gz, err = newGzipBlob(ra, size, io.NewSectionReader(index, 0, index.Size()), &s.blocks)
 			index.Close()
 			if err != nil {
 				log.Printf("tarfs: gsip decode for %s failed, rebuilding: %v", blobDigest, err)
@@ -714,6 +715,10 @@ func (s *Snapshotter) openLayer(ctx context.Context, blobDigest digest.Digest) (
 		if err == nil {
 			var indexBuf bytes.Buffer
 			if encErr := scan.Encode(&indexBuf); encErr == nil {
+				// what reads from here on can go by blocks, as it will the next time
+				if gz, gzErr := newGzipBlob(ra, size, bytes.NewReader(indexBuf.Bytes()), &s.blocks); gzErr == nil {
+					tarRA = gz
+				}
 				ingestGsipIndex(pctx, s.cs, blobDigest, &indexBuf)
 			} else {
 				log.Printf("tarfs: gsip encode for %s: %v (skipping index save)", blobDigest, encErr)

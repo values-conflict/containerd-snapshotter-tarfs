@@ -153,6 +153,9 @@ jobs:
       - name: go test -run 'FUSE|TestView_|TestPrepare_' -v
         run: go test -race -count=1 -run 'FUSE|TestView_|TestPrepare_' -v .
 
+      - name: go test -v ./internal/go2fuse
+        run: go test -race -count=1 -v ./internal/go2fuse
+
       - run: go build -o containerd-snapshotter-tarfs .
 
       - name: start snapshotter

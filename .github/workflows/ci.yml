@@ -290,6 +290,29 @@ jobs:
           /mnt/true-final/true
           sudo ctr images unmount /mnt/true-final
 
+      - name: same files as overlayfs
+        run: |
+          # everything about every file of an image has to be the same through tarfs as it is unpacked
+          describe() {
+            (
+              cd "$1"
+              # (what link count and size a directory has depends on the filesystem it is on)
+              sudo find . -mindepth 1 \( -type d -printf '%P %M %U:%G\n' \) -o -printf '%P %M %U:%G %n %s %Ts %l\n' | LC_ALL=C sort
+              sudo find . -type f -print0 | LC_ALL=C sort --zero-terminated | sudo xargs -0 sha256sum
+            )
+          }
+          for image in docker.io/library/bash:latest docker.io/library/debian:trixie-slim; do
+            sudo ctr images pull --snapshotter tarfs "$image"
+            for snapshotter in overlayfs tarfs; do
+              sudo mkdir --parents "/mnt/same-$snapshotter"
+              sudo ctr images mount --snapshotter "$snapshotter" "$image" "/mnt/same-$snapshotter"
+              describe "/mnt/same-$snapshotter" > "/tmp/same-$snapshotter.txt"
+              sudo ctr images unmount "/mnt/same-$snapshotter"
+            done
+            grep --quiet '^usr/' /tmp/same-tarfs.txt
+            diff --unified /tmp/same-overlayfs.txt /tmp/same-tarfs.txt
+          done
+
       - run: docker pull docker.io/library/bash:latest
       - run: docker pull docker.io/tianon/test:sha512
         if: steps.c8d.outputs.sha512 == 'true'

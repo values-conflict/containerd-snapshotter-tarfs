@@ -29,20 +29,20 @@ func ingestGzipLayer(tb testing.TB, cs content.Store, name, body string) digest.
 }
 
 // openAndRead opens blob through s and checks that name holds body
-func openAndRead(tb testing.TB, s *Snapshotter, ctx context.Context, blob digest.Digest, name, body string) fs.FS {
+func openAndRead(tb testing.TB, s *Snapshotter, ctx context.Context, blob digest.Digest, name, body string) *layer {
 	tb.Helper()
-	fsys, err := s.openBlobAsFS(ctx, blob)
+	opened, err := s.openLayer(ctx, blob)
 	if err != nil {
-		tb.Fatalf("openBlobAsFS: %v", err)
+		tb.Fatalf("openLayer: %v", err)
 	}
-	data, err := fs.ReadFile(fsys, name)
+	data, err := fs.ReadFile(mergeLayers(opened), name)
 	if err != nil {
 		tb.Fatalf("ReadFile(%q): %v", name, err)
 	}
 	if string(data) != body {
 		tb.Fatalf("ReadFile(%q) = %q, want %q", name, data, body)
 	}
-	return fsys
+	return opened
 }
 
 func TestOpenBlobAsFS_cache(t *testing.T) {
@@ -50,7 +50,7 @@ func TestOpenBlobAsFS_cache(t *testing.T) {
 	cs := newTestStore(t)
 	s := &Snapshotter{cs: cs}
 	blob := ingestGzipLayer(t, cs, "greeting", "hello")
-	open := func() fs.FS {
+	open := func() *layer {
 		t.Helper()
 		return openAndRead(t, s, ctx, blob, "greeting", "hello")
 	}
@@ -77,7 +77,7 @@ func TestOpenBlobAsFS_cache(t *testing.T) {
 	if err := cs.Delete(ctx, blob); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if _, err := s.openBlobAsFS(ctx, blob); err == nil {
+	if _, err := s.openLayer(ctx, blob); err == nil {
 		t.Error("a layer whose blob is gone was served from the cache")
 	}
 }

@@ -36,7 +36,7 @@ const (
 	labelNS               = "tianon.xyz/values-conflict/tarfs"
 	labelBlobChainID      = labelNS + "/chain-id"                      // label on content-store blobs: chainID of the snapshot that uses this blob
 	labelGsipIndex        = "containerd.io/gc.ref.content.gsip-index"  // label on compressed blobs: digest of the pre-built gsip checkpoint index blob; the gc.ref.content prefix anchors the index blob under GC
-	labelTarfsIndex       = "containerd.io/gc.ref.content.tarfs-index" // label on layer blobs: digest of the pre-built tarfs entry index blob; with both gsip and tarfs indices present, openBlobAsFS needs zero decompression
+	labelTarfsIndex       = "containerd.io/gc.ref.content.tarfs-index" // label on layer blobs: digest of the pre-built tarfs entry index blob; with both gsip and tarfs indices present, openLayer needs zero decompression
 	labelUncompressedSize = labelNS + "/uncompressed-size"             // label on compressed blobs: uncompressed byte count, enabling Apply short-circuit on re-pulls without a cached uncompressed blob
 )
 
@@ -310,8 +310,8 @@ func (s *Snapshotter) findBlobByDiffID(ctx context.Context, diffIDStr string) di
 
 // --- internal helpers ---
 
-// buildLayerStack walks image manifests to find all layers up to and including topChainID, opens each as an fs.FS, and returns them bottom-first.  It also labels each blob with labelBlobChainID for fast future lookup.
-func (s *Snapshotter) buildLayerStack(ctx context.Context, topChainID string) ([]fs.FS, error) {
+// buildLayerStack walks image manifests to find all layers up to and including topChainID, opens each, and returns them bottom-first.  It also labels each blob with labelBlobChainID for fast future lookup.
+func (s *Snapshotter) buildLayerStack(ctx context.Context, topChainID string) ([]*layer, error) {
 	type layerBlob struct {
 		blobDigest digest.Digest
 		chainID    string
@@ -405,15 +405,15 @@ func (s *Snapshotter) buildLayerStack(ctx context.Context, topChainID string) ([
 		// third fallback: reconstruct from parentChains map (populated in Commit for docker commit/build layers).
 		// walks containerd.io/uncompressed blobs to find the new layer blob via the chainID formula.
 		if parentChainID, ok := s.parentChains.Load(topChainID); ok {
-			if parentFSLayers, err2 := s.buildLayerStack(ctx, parentChainID.(string)); err2 == nil {
+			if parentLayers, err2 := s.buildLayerStack(ctx, parentChainID.(string)); err2 == nil {
 				if newBlob := s.findNewLayerBlob(ctx, parentChainID.(string), topChainID); newBlob != "" {
 					pctx2 := propagateNamespace(context.WithoutCancel(ctx))
 					_, _ = s.cs.Update(pctx2, content.Info{
 						Digest: newBlob,
 						Labels: map[string]string{labelBlobChainID: topChainID},
 					}, "labels."+labelBlobChainID)
-					if newFS, err3 := s.openBlobAsFS(ctx, newBlob); err3 == nil {
-						return append(parentFSLayers, newFS), nil // bottom-first; new layer at end
+					if newLayer, err3 := s.openLayer(ctx, newBlob); err3 == nil {
+						return append(parentLayers, newLayer), nil // bottom-first; new layer at end
 					}
 				}
 			}
@@ -426,21 +426,21 @@ func (s *Snapshotter) buildLayerStack(ctx context.Context, topChainID string) ([
 
 	// open each layer blob and cache its chainID label for future fast lookup
 	pctx := propagateNamespace(context.WithoutCancel(ctx))
-	fsLayers := make([]fs.FS, len(layers))
-	for i, layer := range layers {
+	opened := make([]*layer, len(layers))
+	for i, blob := range layers {
 		if _, err := s.cs.Update(pctx, content.Info{
-			Digest: layer.blobDigest,
-			Labels: map[string]string{labelBlobChainID: layer.chainID},
+			Digest: blob.blobDigest,
+			Labels: map[string]string{labelBlobChainID: blob.chainID},
 		}, "labels."+labelBlobChainID); err != nil {
-			log.Printf("tarfs: caching blob label for chainID %s: %v (continuing)", layer.chainID, err)
+			log.Printf("tarfs: caching blob label for chainID %s: %v (continuing)", blob.chainID, err)
 		}
-		fsys, err := s.openBlobAsFS(ctx, layer.blobDigest)
+		l, err := s.openLayer(ctx, blob.blobDigest)
 		if err != nil {
-			return nil, fmt.Errorf("opening layer blob %s: %w", layer.blobDigest, err)
+			return nil, fmt.Errorf("opening layer blob %s: %w", blob.blobDigest, err)
 		}
-		fsLayers[i] = fsys
+		opened[i] = l
 	}
-	return fsLayers, nil
+	return opened, nil
 }
 
 // isExtractionKey reports whether key was created by the containerd unpacker for layer extraction.
@@ -578,14 +578,14 @@ func (s *Snapshotter) mountsFor(key string, kind snapshots.Kind, am *activeMount
 	}
 }
 
-// openLayerByDiffID finds the blob in the content store for diffID and returns it as an fs.FS.
+// openLayerByDiffID finds the blob in the content store for diffID and opens it.
 // Used directly by tests.
-func (s *Snapshotter) openLayerByDiffID(ctx context.Context, diffID digest.Digest) (fs.FS, error) {
+func (s *Snapshotter) openLayerByDiffID(ctx context.Context, diffID digest.Digest) (*layer, error) {
 	blobDigest := s.findBlobByDiffID(ctx, diffID.String())
 	if blobDigest == "" {
 		return nil, fmt.Errorf("no content blob found for diffID %s: %w", diffID, errdefs.ErrNotFound)
 	}
-	return s.openBlobAsFS(ctx, blobDigest)
+	return s.openLayer(ctx, blobDigest)
 }
 
 // readContentBlob reads the full content of a blob from the content store.
@@ -598,14 +598,29 @@ func (s *Snapshotter) readContentBlob(ctx context.Context, d digest.Digest) ([]b
 	return io.ReadAll(io.NewSectionReader(ra, 0, ra.Size()))
 }
 
-// openBlobAsFS opens the blob at blobDigest from the content store and returns it as an fs.FS backed by tarfs.  When both a gsip checkpoint index (labelGsipIndex) and a tarfs entry index (labelTarfsIndex) are present, the function returns without any decompression; FUSE reads then decompress on demand from the nearest checkpoint.  What is opened from saved indices is cached for later calls.
-func (s *Snapshotter) openBlobAsFS(ctx context.Context, blobDigest digest.Digest) (fs.FS, error) {
+// loadEntries returns the tar entry index saved under the digest in label, if there is one to be had.
+func (s *Snapshotter) loadEntries(ctx context.Context, label string) ([]*tarfs.Entry, bool) {
+	ra := s.loadContentBlob(ctx, label)
+	if ra == nil {
+		return nil, false
+	}
+	defer ra.Close()
+	var toc tarfs.TOC
+	if err := json.NewDecoder(io.NewSectionReader(ra, 0, ra.Size())).Decode(&toc); err != nil {
+		log.Printf("tarfs: decoding the file index %s failed, rebuilding: %v", label, err)
+		return nil, false
+	}
+	return toc.Entries, true
+}
+
+// openLayer opens the layer blob at blobDigest from the content store.  With the indices of an earlier scan (or of tardiffs, during the pull) nothing is decompressed until it is read, and what is opened that way is cached for later calls.
+func (s *Snapshotter) openLayer(ctx context.Context, blobDigest digest.Digest) (*layer, error) {
 	// blob data is immutable (content-addressed); detach from the snapshot RPC context so the ReaderAt outlives it, while preserving gRPC metadata (namespace etc.)
 	pctx := propagateNamespace(context.WithoutCancel(ctx))
 	namespace, _ := namespaces.Namespace(pctx)
 	key := layerKey{namespace, blobDigest}
-	if fsys := s.cachedBlobFS(pctx, key); fsys != nil {
-		return fsys, nil
+	if l := s.cachedBlob(pctx, key); l != nil {
+		return l, nil
 	}
 
 	ra, size, err := s.openBlob(pctx, ocispec.Descriptor{Digest: blobDigest})
@@ -619,67 +634,35 @@ func (s *Snapshotter) openBlobAsFS(ctx context.Context, blobDigest digest.Digest
 		ra.Close()
 		return nil, fmt.Errorf("reading blob header for %s: %w", blobDigest, err)
 	}
+	info, _ := s.cs.Info(pctx, blobDigest)
 
-	var tarRA interface {
-		ReadAt([]byte, int64) (int, error)
-	}
-	tarSize := size
-
-	// gsipReader is set during a fresh gzip scan; drained and encoded after tarfs.New
-	var gsipReader *gsip.Reader
-	// saveTarfsIndex is true when tarfs.New ran against a content-store-backed reader; false for the in-memory bytes.Buffer zstd fallback (offsets are not meaningful outside that buffer)
-	saveTarfsIndex := true
-
+	var (
+		tarRA   io.ReaderAt  = ra // the uncompressed tar
+		tarSize              = size
+		gz      *gzipBlob    // reads a gzip blob from its saved checkpoint index
+		scan    *gsip.Reader // reads a gzip blob which has none, so as to build it
+		savable = true       // whether offsets into tarRA will mean the same another time
+	)
 	switch {
 	case header[0] == 0x1f && header[1] == 0x8b:
 		// gzip-compressed blob (application/vnd.oci.image.layer.v1.tar+gzip)
-		blobInfo, _ := s.cs.Info(pctx, blobDigest)
-		gsipStr := blobInfo.Labels[labelGsipIndex]
-		tarfsStr := blobInfo.Labels[labelTarfsIndex]
-
-		if gsipStr != "" && tarfsStr != "" {
-			// full fast path: both indices present -- reconstruct fs.FS with zero decompression
-			if gsipRA := s.loadContentBlob(pctx, gsipStr); gsipRA != nil {
-				if tarfsRA := s.loadContentBlob(pctx, tarfsStr); tarfsRA != nil {
-					gz, decErr := newGzipBlob(ra, size, io.NewSectionReader(gsipRA, 0, gsipRA.Size()))
-					gsipRA.Close()
-					if decErr == nil {
-						fsys, tDecErr := tarfs.Decode(gz, io.NewSectionReader(tarfsRA, 0, tarfsRA.Size()))
-						tarfsRA.Close()
-						if tDecErr == nil {
-							return s.cacheLayer(key, &cachedLayer{fsys: fsys, gzip: gz}), nil
-						}
-						log.Printf("tarfs: tarfs decode for %s failed, rebuilding: %v", blobDigest, tDecErr)
-					} else {
-						tarfsRA.Close()
-						log.Printf("tarfs: gsip decode for %s failed, rebuilding: %v", blobDigest, decErr)
-					}
-				} else {
-					gsipRA.Close()
-				}
-			}
-		} else if gsipStr != "" {
-			// partial fast path: gsip index present, tarfs index absent -- skip gsip scan, save tarfs index after tarfs.New
-			if gsipRA := s.loadContentBlob(pctx, gsipStr); gsipRA != nil {
-				zr, decErr := gsip.Decode(ra, size, io.NewSectionReader(gsipRA, 0, gsipRA.Size()))
-				gsipRA.Close()
-				if decErr == nil {
-					tarRA = zr
-					tarSize = 1<<63 - 1 // uncompressed size unknown
-					break
-				}
-				log.Printf("tarfs: gsip decode for %s failed, rebuilding: %v", blobDigest, decErr)
-			}
-		}
-		// fresh scan: build gsip checkpoints and tarfs index in one pass
-		zr, gsipErr := gsip.NewReader(ra, size)
-		if gsipErr != nil {
-			ra.Close()
-			return nil, fmt.Errorf("creating gsip reader for %s: %w", blobDigest, gsipErr)
-		}
-		gsipReader = zr
-		tarRA = zr
 		tarSize = 1<<63 - 1 // uncompressed size unknown
+		if index := s.loadContentBlob(pctx, info.Labels[labelGsipIndex]); index != nil {
+			gz, err = newGzipBlob(ra, size, io.NewSectionReader(index, 0, index.Size()))
+			index.Close()
+			if err != nil {
+				log.Printf("tarfs: gsip decode for %s failed, rebuilding: %v", blobDigest, err)
+			} else {
+				tarRA = gz
+			}
+		}
+		if gz == nil {
+			if scan, err = gsip.NewReader(ra, size); err != nil {
+				ra.Close()
+				return nil, fmt.Errorf("creating gsip reader for %s: %w", blobDigest, err)
+			}
+			tarRA = scan
+		}
 
 	case header[0] == 0x28 && header[1] == 0xB5 && header[2] == 0x2F && header[3] == 0xFD:
 		// zstd-compressed blob (application/vnd.oci.image.layer.v1.tar+zstd, produced by BuildKit); cache the full uncompressed content in the content store so the result is file-backed, falling back to bytes.Buffer only if the content store path fails
@@ -692,22 +675,7 @@ func (s *Snapshotter) openBlobAsFS(ctx context.Context, blobDigest digest.Digest
 		zr.Close()
 		if cacheErr == nil {
 			ra.Close()
-			// tarfs fast path: skip tarfs.New if entry index is already saved
-			if tarfsStr := func() string {
-				info, _ := s.cs.Info(pctx, blobDigest)
-				return info.Labels[labelTarfsIndex]
-			}(); tarfsStr != "" {
-				if tarfsRA := s.loadContentBlob(pctx, tarfsStr); tarfsRA != nil {
-					fsys, decErr := tarfs.Decode(ucRA, io.NewSectionReader(tarfsRA, 0, tarfsRA.Size()))
-					tarfsRA.Close()
-					if decErr == nil {
-						return s.cacheLayer(key, &cachedLayer{fsys: fsys}), nil
-					}
-					log.Printf("tarfs: tarfs decode for %s failed, rebuilding: %v", blobDigest, decErr)
-				}
-			}
-			tarRA = ucRA
-			tarSize = ucSize
+			tarRA, tarSize = ucRA, ucSize
 		} else {
 			log.Printf("tarfs: zstd %s: content-store cache failed (%v); falling back to bytes.Buffer", blobDigest, cacheErr)
 			zr2, zstdErr2 := zstd.NewReader(io.NewSectionReader(ra, 0, size))
@@ -722,37 +690,30 @@ func (s *Snapshotter) openBlobAsFS(ctx context.Context, blobDigest digest.Digest
 			}
 			zr2.Close()
 			data := buf.Bytes()
-			tarRA = bytes.NewReader(data)
-			tarSize = int64(len(data))
-			saveTarfsIndex = false // in-memory buffer; entry offsets are not meaningful outside this call
+			tarRA, tarSize = bytes.NewReader(data), int64(len(data))
+			savable = false
 		}
-
-	default:
-		// uncompressed tar: check for tarfs fast path
-		if tarfsStr := func() string {
-			info, _ := s.cs.Info(pctx, blobDigest)
-			return info.Labels[labelTarfsIndex]
-		}(); tarfsStr != "" {
-			if tarfsRA := s.loadContentBlob(pctx, tarfsStr); tarfsRA != nil {
-				fsys, decErr := tarfs.Decode(ra, io.NewSectionReader(tarfsRA, 0, tarfsRA.Size()))
-				tarfsRA.Close()
-				if decErr == nil {
-					return s.cacheLayer(key, &cachedLayer{fsys: fsys}), nil
-				}
-				log.Printf("tarfs: tarfs decode for %s failed, rebuilding: %v", blobDigest, decErr)
-			}
-		}
-		tarRA = ra
 	}
 
-	fsys, err := tarfs.New(tarRA, tarSize)
+	// a saved entry index serves only where there is nothing left to build from a scan
+	if scan == nil && savable {
+		if entries, ok := s.loadEntries(pctx, info.Labels[labelTarfsIndex]); ok {
+			return s.cacheLayer(key, &cachedLayer{layer: &layer{entries, tarRA}, gzip: gz}), nil
+		}
+	}
 
-	// always drain the gsip goroutine before returning, regardless of tarfs.New success, to avoid a goroutine leak
-	if gsipReader != nil {
-		gsipReader.Wait()
+	tar := io.NewSectionReader(tarRA, 0, tarSize)
+	entries, err := tarfs.Index(tar)
+
+	if scan != nil {
+		// the checkpoints are only complete, and safe to wait for, once the whole stream has been read
+		if _, drainErr := io.Copy(io.Discard, tar); err == nil {
+			err = drainErr
+		}
+		scan.Wait()
 		if err == nil {
 			var indexBuf bytes.Buffer
-			if encErr := gsipReader.Encode(&indexBuf); encErr == nil {
+			if encErr := scan.Encode(&indexBuf); encErr == nil {
 				ingestGsipIndex(pctx, s.cs, blobDigest, &indexBuf)
 			} else {
 				log.Printf("tarfs: gsip encode for %s: %v (skipping index save)", blobDigest, encErr)
@@ -760,21 +721,22 @@ func (s *Snapshotter) openBlobAsFS(ctx context.Context, blobDigest digest.Digest
 		}
 	}
 
-	// save tarfs entry index so future openBlobAsFS calls can skip tarfs.New entirely
-	if saveTarfsIndex && err == nil {
-		var tarfsBuf bytes.Buffer
-		if encErr := fsys.Encode(&tarfsBuf); encErr == nil {
-			ingestTarfsIndex(pctx, s.cs, blobDigest, &tarfsBuf)
+	if err != nil {
+		ra.Close()
+		return nil, fmt.Errorf("indexing %s: %w", blobDigest, err)
+	}
+
+	// save the entry index so that later calls need not scan
+	if savable {
+		var indexBuf bytes.Buffer
+		if encErr := json.NewEncoder(&indexBuf).Encode(&tarfs.TOC{Entries: entries}); encErr == nil {
+			ingestTarfsIndex(pctx, s.cs, blobDigest, &indexBuf)
 		} else {
 			log.Printf("tarfs: tarfs encode for %s: %v (skipping index save)", blobDigest, encErr)
 		}
 	}
 
-	if err != nil {
-		ra.Close()
-		return nil, fmt.Errorf("building tarfs for %s: %w", blobDigest, err)
-	}
-	return fsys, nil
+	return &layer{entries, tarRA}, nil
 }
 
 // ingestDecompressedBlob streams decompressed content directly into the content store; if containerd.io/uncompressed is already set on compressedDigest, its algorithm is passed to the writer via WithDescriptor so cw.Digest() uses the right algorithm and we commit at the correct address without a re-hash; sets containerd.io/gc.ref.content.uncompressed to anchor the cached blob under GC, and containerd.io/uncompressed if not already set
@@ -852,7 +814,7 @@ func (s *Snapshotter) ingestDecompressedBlob(ctx context.Context, compressedDige
 	return ra, n, nil
 }
 
-// ingestGsipIndex saves the pre-built gsip checkpoint index for compressedDigest into the content store and labels the source blob with labelGsipIndex for fast lookup on future openBlobAsFS calls.  The index blob is anchored under GC via the gc.ref.content prefix on the label key.  Errors are logged and do not fail the caller -- a missing index is always correctable by a fresh scan.
+// ingestGsipIndex saves the pre-built gsip checkpoint index for compressedDigest into the content store and labels the source blob with labelGsipIndex for fast lookup on future openLayer calls.  The index blob is anchored under GC via the gc.ref.content prefix on the label key.  Errors are logged and do not fail the caller -- a missing index is always correctable by a fresh scan.
 func ingestGsipIndex(ctx context.Context, cs content.Store, compressedDigest digest.Digest, indexData *bytes.Buffer) {
 	// fast-exit if the label is already set (e.g. index built by a concurrent Apply or a previous process)
 	if info, infoErr := cs.Info(ctx, compressedDigest); infoErr == nil && info.Labels[labelGsipIndex] != "" {
@@ -893,7 +855,7 @@ func ingestGsipIndex(ctx context.Context, cs content.Store, compressedDigest dig
 	}
 }
 
-// ingestTarfsIndex saves the pre-built tarfs entry index for blobDigest into the content store and labels the source blob with labelTarfsIndex.  Combined with a pre-built gsip index, this allows openBlobAsFS to reconstruct the fs.FS without any decompression.  Errors are logged and do not fail the caller.
+// ingestTarfsIndex saves the pre-built tarfs entry index for blobDigest into the content store and labels the source blob with labelTarfsIndex.  Combined with a pre-built gsip index, this allows openLayer to reconstruct the fs.FS without any decompression.  Errors are logged and do not fail the caller.
 func ingestTarfsIndex(ctx context.Context, cs content.Store, blobDigest digest.Digest, indexData *bytes.Buffer) {
 	if info, infoErr := cs.Info(ctx, blobDigest); infoErr == nil && info.Labels[labelTarfsIndex] != "" {
 		return

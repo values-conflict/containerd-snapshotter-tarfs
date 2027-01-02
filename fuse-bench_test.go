@@ -10,7 +10,7 @@ import (
 	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
-// BenchmarkFUSEMount measures the cost of go2fuse.Mount + server.Unmount for a [LayeredFS] of
+// BenchmarkFUSEMount measures the cost of go2fuse.Mount + server.Unmount for the tree of an image of
 // varying depth.  This is the FUSE-specific overhead tarfs pays on every View/Prepare that
 // the overlay snapshotter does not: the kernel mount(2) handshake and the serve goroutine
 // setup, not including any actual file reads through the mount.
@@ -25,13 +25,13 @@ func BenchmarkFUSEMount(b *testing.B) {
 	for _, depth := range []int{1, 5, 10, 20} {
 		b.Run(fmt.Sprintf("depth=%d", depth), func(b *testing.B) {
 			layers := buildReadFileStack(b, depth, "bench content\n")
-			lfs := &LayeredFS{layers: layers}
+			merged := mergeLayers(layers...)
 			mountDir := b.TempDir()
 
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				server, err := go2fuse.Mount(mountDir, lfs, &gofusefs.Options{
+				server, err := go2fuse.Mount(mountDir, merged, &gofusefs.Options{
 					MountOptions: fuse.MountOptions{
 						DirectMount: true,
 					},

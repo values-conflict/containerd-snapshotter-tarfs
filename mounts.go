@@ -8,7 +8,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
 
@@ -104,12 +103,7 @@ func (s *Snapshotter) mountImage(ctx context.Context, m *imageMount) error {
 	if err != nil {
 		return fmt.Errorf("building layer stack: %w", err)
 	}
-	// buildLayerStack returns bottom-first; LayeredFS wants top-first
-	slices.Reverse(layers)
-	merged := layers[0]
-	if len(layers) > 1 {
-		merged = &LayeredFS{layers: layers}
-	}
+	merged := mergeLayers(layers...)
 
 	dir := filepath.Join(s.root, "mounts")
 	if err := os.MkdirAll(dir, 0o755); err != nil {

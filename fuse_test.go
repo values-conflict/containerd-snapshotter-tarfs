@@ -18,7 +18,7 @@ import (
 // skipUnlessFUSEMounts skips the test unless a trivial FUSE mount actually works in this environment.  It does not require a fusermount binary: DirectMount only needs access to /dev/fuse and CAP_SYS_ADMIN, and the snapshotter's own mounts rely on that.  The probe must use the same mount options as the snapshotter's real mount (see buildMount) so that it skips exactly where View cannot mount -- notably AllowOther, which the fusermount fallback (non-root) refuses unless /etc/fuse.conf sets user_allow_other.
 func skipUnlessFUSEMounts(tb testing.TB) {
 	tb.Helper()
-	probe := makeTar(tb, []struct{ name, body string }{{"probe", ""}})
+	probe := mergeLayers(makeTar(tb, []struct{ name, body string }{{"probe", ""}}))
 	server, err := go2fuse.Mount(tb.TempDir(), probe, &gofusefs.Options{
 		MountOptions: fuse.MountOptions{
 			FsName:      "tarfs-probe",
@@ -36,20 +36,20 @@ func skipUnlessFUSEMounts(tb testing.TB) {
 func TestFUSEMount_singleLayer(t *testing.T) {
 	skipUnlessFUSEMounts(t)
 
-	layer := makeTar(t, []struct{ name, body string }{
+	image := mergeLayers(makeTar(t, []struct{ name, body string }{
 		{"etc/", ""},
 		{"etc/hostname", "fusehost"},
 		{"usr/", ""},
 		{"usr/bin/", ""},
 		{"usr/bin/hello", "#!/bin/sh\necho hello\n"},
-	})
+	}))
 
 	mnt := t.TempDir()
 	// DirectMount uses syscall.Mount directly (no fusermount3 subprocess),
 	// which avoids the go-fuse env-stripping issue where it only passes
 	// _FUSE_COMMFD=3 to fusermount3 (dropping $USER).
 	// Falls back to fusermount3 if syscall.Mount fails.
-	server, err := go2fuse.Mount(mnt, layer, &gofusefs.Options{
+	server, err := go2fuse.Mount(mnt, image, &gofusefs.Options{
 		MountOptions: fuse.MountOptions{
 			FsName:      "tarfs-test",
 			Name:        "tarfs-test",

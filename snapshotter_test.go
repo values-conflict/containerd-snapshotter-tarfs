@@ -410,12 +410,13 @@ func TestOpenLayerByDiffID_plain(t *testing.T) {
 	ingestBlob(t, cs, layerData, diffID, ocispec.MediaTypeImageLayer)
 
 	sn := &Snapshotter{cs: cs}
-	layerFS, err := sn.openLayerByDiffID(ctx, diffID)
+	opened, err := sn.openLayerByDiffID(ctx, diffID)
 	if err != nil {
 		t.Fatalf("openLayerByDiffID: %v", err)
 	}
 
-	got, err := fs.ReadFile(layerFS, "etc/greeting")
+	merged := mergeLayers(opened)
+	got, err := fs.ReadFile(merged, "etc/greeting")
 	if err != nil {
 		t.Fatalf("ReadFile etc/greeting: %v", err)
 	}
@@ -424,7 +425,7 @@ func TestOpenLayerByDiffID_plain(t *testing.T) {
 	}
 
 	// verify directory listing
-	dirEntries, err := fs.ReadDir(layerFS, "bin")
+	dirEntries, err := fs.ReadDir(merged, "bin")
 	if err != nil {
 		t.Fatalf("ReadDir bin: %v", err)
 	}
@@ -433,7 +434,7 @@ func TestOpenLayerByDiffID_plain(t *testing.T) {
 	}
 }
 
-// TestOpenLayerByDiffID_multiLayer tests opening layers in a stacked image (LayeredFS with whiteouts).
+// TestOpenLayerByDiffID_multiLayer tests opening layers of a stacked image, with whiteouts.
 func TestOpenLayerByDiffID_multiLayer(t *testing.T) {
 	cs := newTestStore(t)
 	ctx := context.Background()
@@ -475,17 +476,16 @@ func TestOpenLayerByDiffID_multiLayer(t *testing.T) {
 
 	sn := &Snapshotter{cs: cs}
 
-	baseFS, err := sn.openLayerByDiffID(ctx, baseDiff)
+	baseLayer, err := sn.openLayerByDiffID(ctx, baseDiff)
 	if err != nil {
 		t.Fatalf("openLayerByDiffID base: %v", err)
 	}
-	topFS, err := sn.openLayerByDiffID(ctx, topDiff)
+	topLayer, err := sn.openLayerByDiffID(ctx, topDiff)
 	if err != nil {
 		t.Fatalf("openLayerByDiffID top: %v", err)
 	}
 
-	// top-first order for LayeredFS
-	merged := &LayeredFS{layers: []fs.FS{topFS, baseFS}}
+	merged := mergeLayers(baseLayer, topLayer)
 
 	// hostname should be from top layer
 	got, err := fs.ReadFile(merged, "etc/hostname")

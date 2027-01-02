@@ -27,9 +27,9 @@ The standard containerd snapshotters (overlay, native) extract each layer's tar 
 1. Extract the topChainID from the parent snapshot's backend key (last `"/"` component)
 2. Call `buildLayerStack(topChainID)` to find all layer blobs from base to topChainID
 3. Open each blob: gzip via `gsip.NewReader` (or zero-decompression `gsip.Decode` from a persisted checkpoint index), zstd via `klauspost/compress/zstd`, uncompressed tarballs directly
-4. Feed each `io.ReaderAt` into `tarfs.New` to get a seek-capable `fs.FS` over the tar entries
-5. Stack the per-layer `fs.FS` instances into a `LayeredFS` that implements whiteout semantics
-6. Mount the `LayeredFS` as a FUSE filesystem, one per stack of image layers and shared by every snapshot on top of it (`mounts.go`), via `internal/go2fuse` (which adapts `io/fs.FS` to hanwen/go-fuse), with go-fuse's `DirectMount` so it calls `mount(2)` itself and only falls back to the setuid `fusermount` helper if that fails
+4. List the tar entries of each with their offsets (`tarfs.Index`, or the index saved from an earlier time)
+5. Apply the layers one on top of another, base first, into one in-memory tree (`mergeLayers` in `layers.go`), as unpacking them would: whiteouts delete, symlinked directories are written through, missing parents are made, and hardlinks share a node
+6. Mount that tree as a FUSE filesystem, one per stack of image layers and shared by every snapshot on top of it (`mounts.go`), via `internal/go2fuse` (which adapts `io/fs.FS` to hanwen/go-fuse), with go-fuse's `DirectMount` so it calls `mount(2)` itself and only falls back to the setuid `fusermount` helper if that fails
 7. Return the FUSE mount point as a bind mount (View) or as the lowerdir of an overlayfs mount (Active/writable), with the upper dirs of any committed snapshots stacked above it as further lowerdirs
 
 **Snapshot kinds:**
@@ -79,7 +79,7 @@ $ git clone --depth=1 https://github.com/containerd/containerd .tmp/containerd
 
 **What each clone provides:**
 - `.tmp/targz` -- `tarfs` and `gsip` source; the `tarfs.FS` type and `gsip.Reader` are the innermost layer of our stack
-- `.tmp/dagdotdev` -- `pkg/soci` contains a `MultiFS` and whiteout-aware `ReadDir`; used as inspiration for the `LayeredFS` whiteout logic in `layers.go`
+- `.tmp/dagdotdev` -- `pkg/soci` contains a `MultiFS` and whiteout-aware `ReadDir`, another take on merging layers
 - `.tmp/containerd` -- containerd source; interface and type definitions for the snapshotter/content-store APIs; run `make` inside this directory to produce the `bin/containerd` and `bin/ctr` binaries used in *How to run* below
 
 ## Dependency notes
@@ -100,11 +100,11 @@ The containerd v2 project splits its API (gRPC-generated protobuf stubs) into a 
 
 **`containerd.io/uncompressed` label:** this label is set on the compressed blob by the unpacker after successful extraction.  `buildLayerStack` uses the manifest walk (not this label) to find layer blobs, which avoids depending on extraction timing.  The label IS used by `findBlobByDiffID` (the test path for uncompressed blobs) and by `findNewLayerBlob` (the chainID-formula fallback for docker commit/build layers).
 
-**BuildKit snapshot ordering (Commit-before-diff):** BuildKit calls `Commit` on our proxy BEFORE computing the diff blob for the new image layer.  After Commit, BuildKit creates a `View` of the committed snapshot and diffs it against the parent to produce the layer tar.  Our Commit was calling `stopMount` (unmounting FUSE), so the View fell back to serving only the parent's OCI layers -- the diff came out empty, and the new layer blob had no files.  Fix: preserve the active snapshot's `upperDir` in `upperDirs` at Commit time so that any subsequent View of the committed snapshot has the new files on top.  The next build step is also prepared on top of the committed snapshot with no layer blob for it, so `upperDirs` holds the whole chain of upper dirs, not only the last.  They are stacked as overlayfs lowerdirs above the FUSE mount, so overlayfs reads the deletions it recorded in them (0:0 character devices and opaque xattrs) itself; `LayeredFS` only ever sees image layers and their OCI `.wh.` names.  The classic builder (`DOCKER_BUILDKIT=0`) does NOT have this issue because it computes the diff from the overlay's upper dir directly before calling Commit.
+**BuildKit snapshot ordering (Commit-before-diff):** BuildKit calls `Commit` on our proxy BEFORE computing the diff blob for the new image layer.  After Commit, BuildKit creates a `View` of the committed snapshot and diffs it against the parent to produce the layer tar.  Our Commit was calling `stopMount` (unmounting FUSE), so the View fell back to serving only the parent's OCI layers -- the diff came out empty, and the new layer blob had no files.  Fix: preserve the active snapshot's `upperDir` in `upperDirs` at Commit time so that any subsequent View of the committed snapshot has the new files on top.  The next build step is also prepared on top of the committed snapshot with no layer blob for it, so `upperDirs` holds the whole chain of upper dirs, not only the last.  They are stacked as overlayfs lowerdirs above the FUSE mount, so overlayfs reads the deletions it recorded in them (0:0 character devices and opaque xattrs) itself; `mergeLayers` only ever sees image layers and their OCI `.wh.` names.  The classic builder (`DOCKER_BUILDKIT=0`) does NOT have this issue because it computes the diff from the overlay's upper dir directly before calling Commit.
 
-**BuildKit layer compression:** BuildKit produces zstd-compressed layers (`application/vnd.oci.image.layer.v1.tar+zstd`, magic `0x28 0xB5 0x2F 0xFD`) while the classic builder produces gzip.  Failing to detect zstd causes `tarfs.New` to silently parse the compressed frame as an uncompressed tar, returning an empty FS with no error.
+**BuildKit layer compression:** BuildKit produces zstd-compressed layers (`application/vnd.oci.image.layer.v1.tar+zstd`, magic `0x28 0xB5 0x2F 0xFD`) while the classic builder produces gzip.  Failing to detect zstd risks parsing the compressed frame as an uncompressed tar.
 
-**gsip and random-access reads:** `gsip.NewReader` builds gzip checkpoints asynchronously via a goroutine; `zr.Wait()` (called in both `Apply` and `openBlobAsFS` after the initial scan) ensures the goroutine drains before `Encode` is called.  The old `runtime.Gosched()` workaround is gone -- `Wait()` is the correct fix.  For tests, use uncompressed tar blobs (diffID == blob digest, no gsip involved) to test the FS layer without gsip timing concerns.
+**gsip and random-access reads:** `gsip.NewReader` builds gzip checkpoints asynchronously via a goroutine; `zr.Wait()` (called in both `Apply` and `openLayer` after the initial scan) ensures the goroutine drains before `Encode` is called.  The old `runtime.Gosched()` workaround is gone -- `Wait()` is the correct fix.  For tests, use uncompressed tar blobs (diffID == blob digest, no gsip involved) to test the FS layer without gsip timing concerns.
 
 ## FUSE and namespace setup
 
@@ -131,9 +131,9 @@ $ docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --volume /tmp/tarfs.tes
 
 ## gsip (gzip random-access) notes
 
-`openBlobAsFS` uses a tiered approach for gzip layers.  On first access: `gsip.NewReader` builds deflate checkpoints asynchronously; `tarfs.New` does one uncompressed pass to build the entry index; `zr.Wait()` (not `runtime.Gosched()`) ensures the checkpoint goroutine drains before `Encode` is called.  Both indices are then persisted as content-store blobs: `containerd.io/gc.ref.content.gsip-index` (checkpoint index) and `containerd.io/gc.ref.content.tarfs-index` (tar entry index).  On subsequent accesses, `gsip.Decode` + `tarfs.Decode` reconstruct the `fs.FS` with zero decompression -- FUSE reads decompress on demand from the nearest gsip checkpoint.  Index blobs carry `gc.ref.content` labels and are GC-collected alongside their source blob.
+`openLayer` uses a tiered approach for gzip layers.  On first access: `gsip.NewReader` builds deflate checkpoints asynchronously; `tarfs.Index` does one uncompressed pass to build the entry index; `zr.Wait()` (not `runtime.Gosched()`) ensures the checkpoint goroutine drains before `Encode` is called.  Both indices are then persisted as content-store blobs: `containerd.io/gc.ref.content.gsip-index` (checkpoint index) and `containerd.io/gc.ref.content.tarfs-index` (tar entry index).  On subsequent accesses, `gsip.Decode` and the saved entry index give everything needed with zero decompression -- FUSE reads decompress on demand from the nearest gsip checkpoint.  Index blobs carry `gc.ref.content` labels and are GC-collected alongside their source blob.
 
-`tardiffs.Apply` also builds and persists both indices as a side effect of computing the diffID (only the tarfs one for zstd and uncompressed layers), so a pulled layer typically has nothing left to scan by the time `openBlobAsFS` runs.
+`tardiffs.Apply` also builds and persists both indices as a side effect of computing the diffID (only the tarfs one for zstd and uncompressed layers), so a pulled layer typically has nothing left to scan by the time `openLayer` runs.
 
 **Layer cache** (`cache.go`): a layer opened from its saved indices is kept, by namespace and blob digest, for every later mount, because fetching and decoding them is most of the cost of a `Prepare`.  `gsip.Reader` never lets go of a decompressor it has started, so gzip layers are read through `gzipBlob`, which can replace its reader; every unmount does that to all cached layers.  Layers whose blobs are gone are dropped from the cache.
 

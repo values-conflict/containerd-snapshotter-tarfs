@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -32,7 +33,7 @@ func NewTarfsDiffer(cs content.Store) *TarfsDiffer {
 	return &TarfsDiffer{cs: cs}
 }
 
-// Apply streams and decompresses the blob described by req, hashing the uncompressed bytes to produce the diffID without writing any files to disk.  On the same pass it builds and persists the tarfs entry index of the layer, and for gzip blobs the gsip checkpoint index, so that openBlobAsFS has nothing left to scan.  Non-empty mounts indicate a non-tarfs snapshotter (overlayfs, native, etc.); in that case Apply returns codes.Unimplemented so the diff service falls through to the walking differ, which handles the extraction correctly.  The tarfs snapshotter always returns nil mounts for extraction-keyed snapshots, so zero-mount calls are always tarfs extractions.
+// Apply streams and decompresses the blob described by req, hashing the uncompressed bytes to produce the diffID without writing any files to disk.  On the same pass it builds and persists the tarfs entry index of the layer, and for gzip blobs the gsip checkpoint index, so that openLayer has nothing left to scan.  Non-empty mounts indicate a non-tarfs snapshotter (overlayfs, native, etc.); in that case Apply returns codes.Unimplemented so the diff service falls through to the walking differ, which handles the extraction correctly.  The tarfs snapshotter always returns nil mounts for extraction-keyed snapshots, so zero-mount calls are always tarfs extractions.
 func (d *TarfsDiffer) Apply(ctx context.Context, req *diffapi.ApplyRequest) (*diffapi.ApplyResponse, error) {
 	// non-empty mounts = non-tarfs snapshotter; signal the diff service to fall through to walking
 	if len(req.Mounts) > 0 {
@@ -75,7 +76,7 @@ func (d *TarfsDiffer) Apply(ctx context.Context, req *diffapi.ApplyRequest) (*di
 
 	size := ra.Size()
 
-	// detect compression by magic bytes (same scheme as openBlobAsFS)
+	// detect compression by magic bytes (same scheme as openLayer)
 	header := make([]byte, 4)
 	if _, err := ra.ReadAt(header, 0); err != nil {
 		return nil, fmt.Errorf("reading header of %s: %w", blobDigest, err)
@@ -150,43 +151,32 @@ func (d *TarfsDiffer) Apply(ctx context.Context, req *diffapi.ApplyRequest) (*di
 // readLayer reads the whole of the uncompressed layer tar of blobDigest from r, and returns its diffID, its size, and its encoded tarfs entry index.  The index is nil, and why is logged, if it could not be made.
 func readLayer(blobDigest digest.Digest, r io.Reader) (digest.Digest, int64, *bytes.Buffer, error) {
 	digester := digest.Canonical.Digester()
-	hashed := io.TeeReader(r, digester.Hash())
+	var size byteCounter
+	hashed := io.TeeReader(r, io.MultiWriter(digester.Hash(), &size))
 
-	tarRA := &sequentialReaderAt{r: hashed}
-	fsys, tarErr := tarfs.New(tarRA, 1<<63-1)
+	entries, tarErr := tarfs.Index(hashed)
 
 	// what follows the end of the tar (or whatever tarfs gave up on) is part of the diffID too
-	rest, err := io.Copy(io.Discard, hashed)
-	if err != nil {
+	if _, err := io.Copy(io.Discard, hashed); err != nil {
 		return "", 0, nil, err
 	}
 
 	index := &bytes.Buffer{}
 	if tarErr == nil {
-		tarErr = fsys.Encode(index)
+		tarErr = json.NewEncoder(index).Encode(&tarfs.TOC{Entries: entries})
 	}
 	if tarErr != nil {
 		log.Printf("tarfs: tarfs index for %s: %v (skipping index save)", blobDigest, tarErr)
 		index = nil
 	}
 
-	return digester.Digest(), tarRA.off + rest, index, nil
+	return digester.Digest(), int64(size), index, nil
 }
 
-// sequentialReaderAt reads r through [io.ReaderAt], for a caller which never goes back or skips ahead.
-type sequentialReaderAt struct {
-	r   io.Reader
-	off int64
-}
+// byteCounter counts the bytes written to it.
+type byteCounter int64
 
-func (s *sequentialReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	if off != s.off {
-		return 0, fmt.Errorf("read at offset %d of a stream which is at %d", off, s.off)
-	}
-	n, err := io.ReadFull(s.r, p)
-	s.off += int64(n)
-	if err == io.ErrUnexpectedEOF {
-		err = io.EOF
-	}
-	return n, err
+func (c *byteCounter) Write(p []byte) (int, error) {
+	*c += byteCounter(len(p))
+	return len(p), nil
 }
